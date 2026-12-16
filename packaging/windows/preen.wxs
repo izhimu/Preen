@@ -1,0 +1,31 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Preen" Manufacturer="Preen" Version="$(var.Version)"
+           UpgradeCode="A4E71D92-5C8B-43F9-9B2E-7D6A4C1F8E35" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Preen is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Preen">
+        <Component Id="Application" Guid="3C9E2B74-8D1A-46E0-A5F3-2B8C9D4E1A67">
+          <File Source="$(var.Binary)" KeyPath="yes">
+            <Shortcut Id="LaunchPreen" Directory="ProgramMenuFolder" Name="Preen"
+                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+        <Directory Id="Skills" Name="skills">
+          <Directory Id="PreenSkill" Name="preen">
+            <Component Id="Skill"><File Source="skills/preen/SKILL.md" /></Component>
+          </Directory>
+        </Directory>
+        <Directory Id="Licenses" Name="licenses">
+          <Component Id="License"><File Source="licenses/gpui-input-APACHE-2.0.txt" /></Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="Preen">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="Skill" />
+      <ComponentRef Id="License" />
+    </Feature>
+  </Package>
+</Wix>

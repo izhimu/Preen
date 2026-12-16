@@ -1,6 +1,7 @@
 //! Root GPUI Workbench View for Preen: 3-view full-height sidebar + standalone Settings gear
-//! (`Ctrl+,` / `⌘,`), `44px` unified topbar, smooth `PaletteCrossfade` + `.frosted_backdrop()`,
-//! `/` search focus, `Esc` layered dismiss, and toast feedback.
+//! (`Ctrl+,` / `⌘,`), `44px` unified topbar with release update indicator, live background host
+//! config drift watcher, smooth `PaletteCrossfade` + `.frosted_backdrop()`, `/` search focus,
+//! `Esc` layered dismiss, and toast feedback.
 
 mod mcp;
 mod modals;
@@ -9,6 +10,7 @@ mod skills;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -34,16 +36,19 @@ use perch_ui::{
 };
 
 use crate::{
-    adapters::adapter_for,
+    adapters::{adapter_for, compute_host_fingerprint},
     core::{
         apply::{
             delete_managed_mcp, delete_managed_skill, scan_host_agents, set_mcp_agents_enabled,
-            set_skill_agents_enabled, upsert_managed_mcp,
+            set_skill_agents_enabled, update_managed_git_skill, upsert_managed_mcp,
         },
         mcp_probe::probe_mcp_server,
         model::{AgentId, McpServerEntry, McpTransport},
         registry::{OwnershipLedger, PreenConfig},
-        skill_store::{create_new_skill, import_local_skill_dir},
+        skill_store::{
+            create_new_skill, import_git_skill, import_local_skill_dir, inspect_skill,
+            update_skill_metadata,
+        },
     },
     gui::{
         shell::{
@@ -53,11 +58,12 @@ use crate::{
         },
         state::{
             ActiveModal, McpListFilter, PrimaryView, RuntimeState, SettingsCategory,
-            SkillListFilter, SkillModalMode, UiPreferences, ZOOM_RANGE,
+            SkillListFilter, SkillModalMode, UiLocale, UiPreferences, ZOOM_RANGE,
         },
         theme::{PreenTheme, ThemeFilter},
     },
     platform::PreenPaths,
+    update::Updater,
 };
 
 actions!(
@@ -100,6 +106,7 @@ pub struct PreenAppView {
     pub(super) config: PreenConfig,
     pub(super) ledger: OwnershipLedger,
     pub(super) ui_prefs: UiPreferences,
+    pub(super) updater: Updater,
     pub(super) active_view: PrimaryView,
     pub(super) active_modal: Option<ActiveModal>,
     last_modal: Option<ActiveModal>,
@@ -109,8 +116,10 @@ pub struct PreenAppView {
     pub(super) skill_search_input: Entity<TextInput>,
     pub(super) mcp_search_input: Entity<TextInput>,
 
-    // Skill create/import modal inputs
+    // Skill create/import/edit modal inputs
     pub(super) skill_path_input: Entity<TextInput>,
+    pub(super) skill_git_url_input: Entity<TextInput>,
+    pub(super) skill_git_subpath_input: Entity<TextInput>,
     pub(super) skill_id_input: Entity<TextInput>,
     pub(super) skill_desc_input: Entity<TextInput>,
     pub(super) skill_tags_input: Entity<TextInput>,
@@ -152,30 +161,53 @@ impl PreenAppView {
                 imported_mcps: Vec::new(),
                 total_unmanaged: 0,
             });
+        let host_fingerprint = compute_host_fingerprint(&paths);
         let selected_skill = config.skills.keys().next().cloned();
         let selected_mcp = config.mcp_servers.keys().next().cloned();
+        let loc = ui_prefs.locale;
 
         let skill_search_input = cx.new(|cx| {
-            TextInput::new(cx, "", "搜索技能名称、简介或标签 (/)")
-                .with_leading_icon(IconName::Search)
-                .with_clearable(true)
+            TextInput::new(
+                cx,
+                "",
+                loc.tr("搜索技能名称、简介或标签 (/)", "Search skills, summaries, or tags (/)"),
+            )
+            .with_leading_icon(IconName::Search)
+            .with_clearable(true)
         });
         let mcp_search_input = cx.new(|cx| {
-            TextInput::new(cx, "", "搜索 MCP 服务或端点 (/)")
-                .with_leading_icon(IconName::Search)
-                .with_clearable(true)
+            TextInput::new(
+                cx,
+                "",
+                loc.tr("搜索 MCP 服务或端点 (/)", "Search MCP servers or endpoints (/)"),
+            )
+            .with_leading_icon(IconName::Search)
+            .with_clearable(true)
         });
 
         let skill_path_input =
-            cx.new(|cx| TextInput::new(cx, "", "例如 ~/code/my-skills/rust-gpui-craft"));
-        let skill_id_input = cx.new(|cx| TextInput::new(cx, "", "例如 rust-gpui-craft"));
-        let skill_desc_input =
-            cx.new(|cx| TextInput::new(cx, "", "简述该技能解决的核心任务与触发场景"));
+            cx.new(|cx| TextInput::new(cx, "", "~/code/my-skills/rust-gpui-craft"));
+        let skill_git_url_input = cx.new(|cx| {
+            TextInput::monospace(
+                cx,
+                "",
+                "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
+            )
+        });
+        let skill_git_subpath_input =
+            cx.new(|cx| TextInput::monospace(cx, "", "skills/webapp-testing"));
+        let skill_id_input = cx.new(|cx| TextInput::new(cx, "", "rust-gpui-craft"));
+        let skill_desc_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "",
+                loc.tr("简述该技能解决的核心任务与触发场景", "Concise summary of what this skill does"),
+            )
+        });
         let skill_tags_input = cx.new(|cx| TextInput::new(cx, "", "rust, gpui"));
 
-        let mcp_id_input = cx.new(|cx| TextInput::new(cx, "", "例如 waldo 或 postgres-local"));
-        let mcp_command_input =
-            cx.new(|cx| TextInput::monospace(cx, "", "npx 或二进制命令路径"));
+        let mcp_id_input = cx.new(|cx| TextInput::new(cx, "", "waldo / postgres-local"));
+        let mcp_command_input = cx.new(|cx| TextInput::monospace(cx, "", "npx"));
         let mcp_args_input = cx.new(|cx| {
             TextInput::monospace(
                 cx,
@@ -199,7 +231,8 @@ impl PreenAppView {
                 let sz = win.viewport_size();
                 let w = f32::from(sz.width).round() as u32;
                 let h = f32::from(sz.height).round() as u32;
-                if w >= 820 && h >= 560
+                if w >= 820
+                    && h >= 560
                     && (this.ui_prefs.window_width != w || this.ui_prefs.window_height != h)
                 {
                     this.ui_prefs.window_width = w;
@@ -209,6 +242,61 @@ impl PreenAppView {
             }
         });
 
+        let updater = Updater::default();
+
+        // Silent startup release check (non-blocking)
+        let updater_bg = updater.clone();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = cx
+                .background_executor()
+                .spawn(async move { updater_bg.check_auto() })
+                .await;
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+
+        // Lightweight zero-parsing host file drift watcher (every 4s checks mtimes in background)
+        let watch_paths = paths.clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(4))
+                    .await;
+                let wp = watch_paths.clone();
+                let fp = cx
+                    .background_executor()
+                    .spawn(async move { compute_host_fingerprint(&wp) })
+                    .await;
+                let keep_running = view.update(cx, |this, cx| {
+                    if !this.runtime.submitting_git_import
+                        && this.runtime.pulling_git_skill.is_none()
+                        && fp != this.runtime.host_fingerprint
+                    {
+                        this.runtime.host_fingerprint = fp;
+                        if let Ok(fresh_cfg) = PreenConfig::load_or_default(&this.paths) {
+                            this.config = fresh_cfg;
+                        }
+                        if let Ok(fresh_ledger) = OwnershipLedger::load_or_default(&this.paths) {
+                            this.ledger = fresh_ledger;
+                        }
+                        if let Ok(report) =
+                            scan_host_agents(&this.paths, &mut this.config, &mut this.ledger, None)
+                        {
+                            this.runtime.scan_report = report;
+                        }
+                        cx.notify();
+                    }
+                });
+                if keep_running.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let initial_palette = ui_prefs.theme.palette();
 
         Self {
@@ -216,11 +304,13 @@ impl PreenAppView {
             config,
             ledger,
             ui_prefs,
+            updater,
             active_view: PrimaryView::Overview,
             active_modal: None,
             last_modal: None,
             runtime: RuntimeState {
                 scan_report,
+                host_fingerprint,
                 selected_skill,
                 selected_mcp,
                 skill_filter: SkillListFilter::All,
@@ -228,6 +318,8 @@ impl PreenAppView {
                 reveal_mcp_secrets: false,
                 probing_mcp: None,
                 probe_reports: BTreeMap::new(),
+                pulling_git_skill: None,
+                submitting_git_import: false,
                 settings_category: SettingsCategory::Appearance,
                 theme_filter: ThemeFilter::All,
                 skill_modal_mode: SkillModalMode::ImportLocal,
@@ -238,6 +330,8 @@ impl PreenAppView {
             skill_search_input,
             mcp_search_input,
             skill_path_input,
+            skill_git_url_input,
+            skill_git_subpath_input,
             skill_id_input,
             skill_desc_input,
             skill_tags_input,
@@ -297,6 +391,15 @@ impl PreenAppView {
         cx.notify();
     }
 
+    pub(super) fn apply_locale(&mut self, next: UiLocale, cx: &mut Context<Self>) {
+        if self.ui_prefs.locale == next {
+            return;
+        }
+        self.ui_prefs.locale = next;
+        let _ = self.ui_prefs.save(&self.paths);
+        cx.notify();
+    }
+
     pub(super) fn step_zoom(&mut self, delta: i16, cx: &mut Context<Self>) {
         let next = (self.ui_prefs.zoom_percent as i16 + delta)
             .clamp(*ZOOM_RANGE.start() as i16, *ZOOM_RANGE.end() as i16) as u16;
@@ -307,26 +410,51 @@ impl PreenAppView {
         }
     }
 
+    pub(super) fn open_path_in_system(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = open::that(path) {
+            self.show_toast(format!("打开目录失败：{err}"), cx);
+        }
+    }
+
+    pub(super) fn open_url_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(err) = open::that(url) {
+            self.show_toast(format!("打开链接失败：{err}"), cx);
+        }
+    }
+
     pub(super) fn refresh_host_scan(&mut self, show_notice: bool, cx: &mut Context<Self>) {
+        let loc = self.ui_prefs.locale;
         match scan_host_agents(&self.paths, &mut self.config, &mut self.ledger, None) {
             Ok(report) => {
                 let unmanaged = report.total_unmanaged;
                 self.runtime.scan_report = report;
+                self.runtime.host_fingerprint = compute_host_fingerprint(&self.paths);
                 if show_notice {
                     if unmanaged > 0 {
+                        let msg = match loc {
+                            UiLocale::ZhCn => {
+                                format!("扫描完成：发现 {unmanaged} 项外部未纳管配置")
+                            }
+                            UiLocale::EnUs => {
+                                format!("Scan complete: {unmanaged} unmanaged items detected")
+                            }
+                        };
+                        self.show_toast(msg, cx);
+                    } else {
                         self.show_toast(
-                            format!("扫描完成：发现 {unmanaged} 项外部未纳管配置"),
+                            loc.tr(
+                                "扫描完成：所有客户端配置已同步",
+                                "Scan complete: all client configs in sync",
+                            ),
                             cx,
                         );
-                    } else {
-                        self.show_toast("扫描完成：所有客户端配置已同步", cx);
                     }
                 } else {
                     cx.notify();
                 }
             }
             Err(err) => {
-                self.show_toast(format!("扫描失败：{err}"), cx);
+                self.show_toast(format!("{}: {err}", loc.tr("扫描失败", "Scan failed")), cx);
             }
         }
     }
@@ -336,6 +464,7 @@ impl PreenAppView {
         scope: Option<AgentId>,
         cx: &mut Context<Self>,
     ) {
+        let loc = self.ui_prefs.locale;
         match scan_host_agents(&self.paths, &mut self.config, &mut self.ledger, Some(scope)) {
             Ok(report) => {
                 let s_cnt = report.imported_skills.len();
@@ -347,12 +476,14 @@ impl PreenAppView {
                     self.runtime.selected_mcp = self.config.mcp_servers.keys().next().cloned();
                 }
                 self.runtime.scan_report = report;
-                self.show_toast(
-                    format!("已收编 {s_cnt} 项 Skills 与 {m_cnt} 项 MCP 服务"),
-                    cx,
-                );
+                self.runtime.host_fingerprint = compute_host_fingerprint(&self.paths);
+                let msg = match loc {
+                    UiLocale::ZhCn => format!("已收编 {s_cnt} 项 Skills 与 {m_cnt} 项 MCP 服务"),
+                    UiLocale::EnUs => format!("Adopted {s_cnt} Skills and {m_cnt} MCP servers"),
+                };
+                self.show_toast(msg, cx);
             }
-            Err(err) => self.show_toast(format!("收编失败：{err}"), cx),
+            Err(err) => self.show_toast(format!("{}: {err}", loc.tr("收编失败", "Adopt failed")), cx),
         }
     }
 
@@ -363,6 +494,7 @@ impl PreenAppView {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        let loc = self.ui_prefs.locale;
         let targets: BTreeSet<AgentId> = [agent].into_iter().collect();
         match set_skill_agents_enabled(
             &self.paths,
@@ -374,13 +506,23 @@ impl PreenAppView {
         ) {
             Ok(()) => {
                 self.refresh_host_scan(false, cx);
-                let action = if enabled { "已启用" } else { "已停用" };
-                self.show_toast(
-                    format!("{} 上{action}技能 `{skill_id}`", agent.display_name()),
-                    cx,
-                );
+                let msg = match (loc, enabled) {
+                    (UiLocale::ZhCn, true) => {
+                        format!("{} 上已启用技能 `{skill_id}`", agent.display_name())
+                    }
+                    (UiLocale::ZhCn, false) => {
+                        format!("{} 上已停用技能 `{skill_id}`", agent.display_name())
+                    }
+                    (UiLocale::EnUs, true) => {
+                        format!("Enabled `{skill_id}` on {}", agent.display_name())
+                    }
+                    (UiLocale::EnUs, false) => {
+                        format!("Disabled `{skill_id}` on {}", agent.display_name())
+                    }
+                };
+                self.show_toast(msg, cx);
             }
-            Err(err) => self.show_toast(format!("切换技能状态失败：{err}"), cx),
+            Err(err) => self.show_toast(format!("Error: {err}"), cx),
         }
     }
 
@@ -391,6 +533,7 @@ impl PreenAppView {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        let loc = self.ui_prefs.locale;
         let targets: BTreeSet<AgentId> = [agent].into_iter().collect();
         match set_mcp_agents_enabled(
             &self.paths,
@@ -402,13 +545,23 @@ impl PreenAppView {
         ) {
             Ok(()) => {
                 self.refresh_host_scan(false, cx);
-                let action = if enabled { "已接入" } else { "已移除" };
-                self.show_toast(
-                    format!("{} 配置{action} `{server_id}`", agent.display_name()),
-                    cx,
-                );
+                let msg = match (loc, enabled) {
+                    (UiLocale::ZhCn, true) => {
+                        format!("{} 配置已接入 `{server_id}`", agent.display_name())
+                    }
+                    (UiLocale::ZhCn, false) => {
+                        format!("{} 配置已移除 `{server_id}`", agent.display_name())
+                    }
+                    (UiLocale::EnUs, true) => {
+                        format!("Connected `{server_id}` on {}", agent.display_name())
+                    }
+                    (UiLocale::EnUs, false) => {
+                        format!("Removed `{server_id}` from {}", agent.display_name())
+                    }
+                };
+                self.show_toast(msg, cx);
             }
-            Err(err) => self.show_toast(format!("更新客户端配置失败：{err}"), cx),
+            Err(err) => self.show_toast(format!("Error: {err}"), cx),
         }
     }
 
@@ -416,23 +569,124 @@ impl PreenAppView {
         match adapter_for(agent).restore_backup(&self.paths) {
             Ok(_) => {
                 self.refresh_host_scan(false, cx);
-                self.show_toast(format!("已恢复 {} 的最近备份快照", agent.display_name()), cx);
+                let msg = match self.ui_prefs.locale {
+                    UiLocale::ZhCn => format!("已恢复 {} 的最近备份快照", agent.display_name()),
+                    UiLocale::EnUs => format!("Restored latest snapshot for {}", agent.display_name()),
+                };
+                self.show_toast(msg, cx);
             }
-            Err(err) => self.show_toast(format!("恢复备份失败：{err}"), cx),
+            Err(err) => self.show_toast(format!("Error: {err}"), cx),
         }
     }
 
     pub(super) fn open_skill_create_modal(&mut self, cx: &mut Context<Self>) {
         self.skill_path_input.update(cx, |i, cx| i.clear(cx));
+        self.skill_git_url_input.update(cx, |i, cx| i.clear(cx));
+        self.skill_git_subpath_input.update(cx, |i, cx| i.clear(cx));
         self.skill_id_input.update(cx, |i, cx| i.clear(cx));
         self.skill_desc_input.update(cx, |i, cx| i.clear(cx));
         self.skill_tags_input.update(cx, |i, cx| i.clear(cx));
         self.runtime.modal_error = None;
+        self.runtime.submitting_git_import = false;
         self.active_modal = Some(ActiveModal::SkillCreateOrImport);
         cx.notify();
     }
 
+    pub(super) fn open_skill_edit_meta(&mut self, skill_id: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.config.skills.get(skill_id).cloned() else {
+            return;
+        };
+        let info = inspect_skill(&self.paths, skill_id, &entry);
+        let tags_str = info.tags.join(", ");
+        self.skill_desc_input
+            .update(cx, |i, cx| i.set_text(&info.summary, cx));
+        self.skill_tags_input
+            .update(cx, |i, cx| i.set_text(&tags_str, cx));
+        self.runtime.modal_error = None;
+        self.active_modal = Some(ActiveModal::SkillEditMeta {
+            skill_id: skill_id.to_owned(),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn submit_skill_edit_meta(
+        &mut self,
+        skill_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let desc = self.skill_desc_input.read(cx).text();
+        let tags: Vec<String> = self
+            .skill_tags_input
+            .read(cx)
+            .text()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(entry) = self.config.skills.get_mut(skill_id) {
+            update_skill_metadata(entry, Some(&desc), tags);
+            let _ = self.config.save(&self.paths);
+            self.runtime.host_fingerprint = compute_host_fingerprint(&self.paths);
+        }
+        let msg = match self.ui_prefs.locale {
+            UiLocale::ZhCn => format!("已更新技能 `{skill_id}` 元信息"),
+            UiLocale::EnUs => format!("Updated metadata for `{skill_id}`"),
+        };
+        self.close_modal(window, cx);
+        self.show_toast(msg, cx);
+    }
+
+    pub(super) fn trigger_git_skill_pull(&mut self, skill_id: String, cx: &mut Context<Self>) {
+        if self.runtime.pulling_git_skill.is_some() {
+            return;
+        }
+        self.runtime.pulling_git_skill = Some(skill_id.clone());
+        cx.notify();
+
+        let paths_bg = self.paths.clone();
+        let mut config_bg = self.config.clone();
+        let ledger_bg = self.ledger.clone();
+        let sid_bg = skill_id.clone();
+
+        let task = cx.background_executor().spawn(async move {
+            let res = update_managed_git_skill(&paths_bg, &mut config_bg, &ledger_bg, &sid_bg);
+            (res, config_bg)
+        });
+
+        cx.spawn(async move |view, cx| {
+            let (res, updated_cfg) = task.await;
+            let _ = view.update(cx, |this, cx| {
+                this.runtime.pulling_git_skill = None;
+                let loc = this.ui_prefs.locale;
+                match res {
+                    Ok(Some(sha)) => {
+                        this.config = updated_cfg;
+                        this.runtime.host_fingerprint = compute_host_fingerprint(&this.paths);
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("`{skill_id}` 已更新至最新提交 {sha}"),
+                            UiLocale::EnUs => format!("`{skill_id}` updated to commit {sha}"),
+                        };
+                        this.show_toast(msg, cx);
+                    }
+                    Ok(None) => {
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("`{skill_id}` 当前已是上游最新版本"),
+                            UiLocale::EnUs => format!("`{skill_id}` is already up to date"),
+                        };
+                        this.show_toast(msg, cx);
+                    }
+                    Err(err) => {
+                        this.show_toast(format!("{err:#}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn submit_skill_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let loc = self.ui_prefs.locale;
         let tags: Vec<String> = self
             .skill_tags_input
             .read(cx)
@@ -442,11 +696,81 @@ impl PreenAppView {
             .filter(|s| !s.is_empty())
             .collect();
 
+        if self.runtime.skill_modal_mode == SkillModalMode::ImportGit {
+            if self.runtime.submitting_git_import {
+                return;
+            }
+            let raw_url = self.skill_git_url_input.read(cx).text();
+            if raw_url.trim().is_empty() {
+                self.runtime.modal_error = Some(
+                    loc.tr(
+                        "请输入 Git 仓库地址或 GitHub 子目录 URL",
+                        "Please enter a Git URL or GitHub tree URL",
+                    )
+                    .into(),
+                );
+                cx.notify();
+                return;
+            }
+            let subpath = self.skill_git_subpath_input.read(cx).text();
+            let custom_id = self.skill_id_input.read(cx).text();
+            let paths_bg = self.paths.clone();
+            self.runtime.submitting_git_import = true;
+            self.runtime.modal_error = None;
+            cx.notify();
+
+            let task = cx.background_executor().spawn(async move {
+                import_git_skill(
+                    &paths_bg,
+                    &raw_url,
+                    (!subpath.trim().is_empty()).then_some(subpath.trim()),
+                    None,
+                    (!custom_id.trim().is_empty()).then_some(custom_id.trim()),
+                    tags,
+                )
+            });
+
+            cx.spawn(async move |view, cx| {
+                let res = task.await;
+                let _ = view.update(cx, |this, cx| {
+                    this.runtime.submitting_git_import = false;
+                    match res {
+                        Ok((skill_id, entry)) => {
+                            this.config.skills.insert(skill_id.clone(), entry);
+                            let _ = this.config.save(&this.paths);
+                            this.runtime.selected_skill = Some(skill_id.clone());
+                            this.active_view = PrimaryView::Skills;
+                            this.active_modal = None;
+                            this.runtime.modal_error = None;
+                            this.refresh_host_scan(false, cx);
+                            let msg = match this.ui_prefs.locale {
+                                UiLocale::ZhCn => format!("已从 Git 拉取技能 `{skill_id}`"),
+                                UiLocale::EnUs => format!("Imported Git skill `{skill_id}`"),
+                            };
+                            this.show_toast(msg, cx);
+                        }
+                        Err(err) => {
+                            this.runtime.modal_error = Some(format!("{err:#}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
         let res = match self.runtime.skill_modal_mode {
             SkillModalMode::ImportLocal => {
                 let raw_path = self.skill_path_input.read(cx).text();
                 if raw_path.trim().is_empty() {
-                    self.runtime.modal_error = Some("请选择或输入包含 SKILL.md 的本地目录路径".into());
+                    self.runtime.modal_error = Some(
+                        loc.tr(
+                            "请选择或输入包含 SKILL.md 的本地目录路径",
+                            "Please select or enter a folder containing SKILL.md",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -464,6 +788,7 @@ impl PreenAppView {
                 let desc = self.skill_desc_input.read(cx).text();
                 create_new_skill(&self.paths, id.trim(), desc.trim(), "", tags)
             }
+            SkillModalMode::ImportGit => unreachable!(),
         };
 
         match res {
@@ -474,12 +799,63 @@ impl PreenAppView {
                 self.active_view = PrimaryView::Skills;
                 self.refresh_host_scan(false, cx);
                 self.close_modal(window, cx);
-                self.show_toast(format!("技能 `{skill_id}` 已入库"), cx);
+                let msg = match loc {
+                    UiLocale::ZhCn => format!("技能 `{skill_id}` 已入库"),
+                    UiLocale::EnUs => format!("Skill `{skill_id}` added"),
+                };
+                self.show_toast(msg, cx);
             }
             Err(err) => {
                 self.runtime.modal_error = Some(format!("{err:#}"));
                 cx.notify();
             }
+        }
+    }
+
+    pub(super) fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        let updater_bg = self.updater.clone();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { updater_bg.check() });
+        cx.spawn(async move |view, cx| {
+            let _ = task.await;
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_update_install(&mut self, cx: &mut Context<Self>) {
+        let updater_bg = self.updater.clone();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { updater_bg.install() });
+        cx.spawn(async move |view, cx| {
+            let res = task.await;
+            let _ = view.update(cx, |this, cx| {
+                if let Err(err) = res {
+                    this.show_toast(format!("{err:#}"), cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_update_restart(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.updater.restart() {
+            Ok(()) => {
+                perch_ui::motion::cancel_throttled_refreshes_for_window(window, cx);
+                window.remove_window();
+                cx.quit();
+            }
+            Err(err) => self.show_toast(format!("{err:#}"), cx),
         }
     }
 
@@ -602,7 +978,11 @@ impl PreenAppView {
                 self.active_view = PrimaryView::Mcp;
                 self.refresh_host_scan(false, cx);
                 self.close_modal(window, cx);
-                self.show_toast(format!("已保存 MCP 服务 `{server_id}`"), cx);
+                let msg = match self.ui_prefs.locale {
+                    UiLocale::ZhCn => format!("已保存 MCP 服务 `{server_id}`"),
+                    UiLocale::EnUs => format!("Saved MCP server `{server_id}`"),
+                };
+                self.show_toast(msg, cx);
             }
             Err(err) => {
                 self.runtime.modal_error = Some(format!("{err:#}"));
@@ -628,11 +1008,15 @@ impl PreenAppView {
                 self.runtime.selected_skill = self.config.skills.keys().next().cloned();
                 self.refresh_host_scan(false, cx);
                 self.close_modal(window, cx);
-                self.show_toast(format!("已移除技能 `{skill_id}`"), cx);
+                let msg = match self.ui_prefs.locale {
+                    UiLocale::ZhCn => format!("已移除技能 `{skill_id}`"),
+                    UiLocale::EnUs => format!("Removed skill `{skill_id}`"),
+                };
+                self.show_toast(msg, cx);
             }
             Err(err) => {
                 self.close_modal(window, cx);
-                self.show_toast(format!("移除失败：{err}"), cx);
+                self.show_toast(format!("Error: {err}"), cx);
             }
         }
     }
@@ -648,11 +1032,15 @@ impl PreenAppView {
                 self.runtime.selected_mcp = self.config.mcp_servers.keys().next().cloned();
                 self.refresh_host_scan(false, cx);
                 self.close_modal(window, cx);
-                self.show_toast(format!("已移除 MCP 服务 `{server_id}`"), cx);
+                let msg = match self.ui_prefs.locale {
+                    UiLocale::ZhCn => format!("已移除 MCP 服务 `{server_id}`"),
+                    UiLocale::EnUs => format!("Removed MCP server `{server_id}`"),
+                };
+                self.show_toast(msg, cx);
             }
             Err(err) => {
                 self.close_modal(window, cx);
-                self.show_toast(format!("移除失败：{err}"), cx);
+                self.show_toast(format!("Error: {err}"), cx);
             }
         }
     }
@@ -677,30 +1065,43 @@ impl PreenAppView {
             let _ = view.update(cx, |this, cx| {
                 this.runtime.probing_mcp = None;
                 let summary_msg = if report.ok {
-                    format!(
-                        "`{}` 握手正常：{} ms · {} 个工具（~{} Tokens）",
-                        report.server_id,
-                        report.latency_ms,
-                        report.tools.len(),
-                        report.estimated_tokens
-                    )
+                    match this.ui_prefs.locale {
+                        UiLocale::ZhCn => format!(
+                            "`{}` 握手正常：{} ms · {} 个工具（~{} Tokens）",
+                            report.server_id,
+                            report.latency_ms,
+                            report.tools.len(),
+                            report.estimated_tokens
+                        ),
+                        UiLocale::EnUs => format!(
+                            "`{}` healthy: {} ms · {} tools (~{} tokens)",
+                            report.server_id,
+                            report.latency_ms,
+                            report.tools.len(),
+                            report.estimated_tokens
+                        ),
+                    }
                 } else {
                     format!(
-                        "`{}` 握手失败：{}",
+                        "`{}`: {}",
                         report.server_id,
-                        report.error.as_deref().unwrap_or("连接超时")
+                        report.error.as_deref().unwrap_or("Handshake timeout")
                     )
                 };
-                this.runtime
-                    .probe_reports
-                    .insert(server_id, report);
+                this.runtime.probe_reports.insert(server_id, report);
                 this.show_toast(summary_msg, cx);
             });
         })
         .detach();
     }
 
-    fn render_sidebar(&self, p: &ThemePalette, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_sidebar(
+        &self,
+        p: &ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let loc = self.ui_prefs.locale;
         let macos_inset =
             macos_traffic_light_inset_active(cfg!(target_os = "macos"), window.is_fullscreen());
         let top_pad = if macos_inset { 40.0 } else { 14.0 };
@@ -732,7 +1133,7 @@ impl PreenAppView {
             sidebar_nav_item(
                 p,
                 ("preen-primary-nav", v.index()),
-                v.title(),
+                v.title_localized(loc),
                 icon,
                 self.active_view == v,
                 badge,
@@ -748,6 +1149,11 @@ impl PreenAppView {
             p.success_bright
         } else {
             p.subtle_text
+        };
+
+        let footer_status = match loc {
+            UiLocale::ZhCn => format!("{detected_cnt} 个客户端就绪"),
+            UiLocale::EnUs => format!("{detected_cnt} clients ready"),
         };
 
         div()
@@ -766,7 +1172,6 @@ impl PreenAppView {
                     .flex()
                     .flex_col()
                     .child(
-                        // Brand header (drag area)
                         div()
                             .w_full()
                             .pt(ui_length(top_pad))
@@ -836,13 +1241,13 @@ impl PreenAppView {
                         p,
                         "preen-sidebar-agent-status",
                         status_dot_color,
-                        format!("{detected_cnt} 个客户端就绪"),
-                        Some("点击重新扫描本机客户端"),
+                        footer_status,
+                        Some(loc.tr("点击重新扫描本机客户端", "Click to rescan local clients")),
                         Some(std::rc::Rc::new(cx.listener(|this, _, _, cx| {
                             this.refresh_host_scan(true, cx);
                         }))),
                         "preen-sidebar-settings-gear",
-                        "软件设置 (Ctrl+,)",
+                        loc.tr("软件设置 (Ctrl+,)", "Settings (Ctrl+,)"),
                         cx.listener(|this, _, _, cx| {
                             this.active_modal = Some(ActiveModal::Settings);
                             cx.notify();
@@ -851,8 +1256,42 @@ impl PreenAppView {
             )
     }
 
-    fn render_topbar(&self, p: &ThemePalette, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_topbar(
+        &self,
+        p: &ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let loc = self.ui_prefs.locale;
         let mut actions: Vec<AnyElement> = Vec::new();
+
+        let update_snap = self.updater.snapshot();
+        if let Some(ref target_ver) = update_snap.target_version {
+            let pill_label = match loc {
+                UiLocale::ZhCn => format!("新版本 v{target_ver}"),
+                UiLocale::EnUs => format!("Update v{target_ver}"),
+            };
+            actions.push(
+                button(
+                    "topbar-update-available-pill",
+                    p,
+                    pill_label,
+                    ButtonVariant::Outline,
+                    ButtonSize::Small,
+                    Some(IconName::Download),
+                    false,
+                    false,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.runtime.settings_category = SettingsCategory::Updates;
+                        this.active_modal = Some(ActiveModal::Settings);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
         match self.active_view {
             PrimaryView::Overview => {}
             PrimaryView::Skills => {
@@ -860,7 +1299,7 @@ impl PreenAppView {
                     button(
                         "topbar-add-skill-btn",
                         p,
-                        "导入 / 新建技能",
+                        loc.tr("导入 / 新建技能", "Add Skill"),
                         ButtonVariant::Primary,
                         ButtonSize::Small,
                         Some(IconName::Plus),
@@ -879,7 +1318,7 @@ impl PreenAppView {
                     button(
                         "topbar-add-mcp-btn",
                         p,
-                        "新增 MCP",
+                        loc.tr("新增 MCP", "Add MCP"),
                         ButtonVariant::Primary,
                         ButtonSize::Small,
                         Some(IconName::Plus),
@@ -901,7 +1340,7 @@ impl PreenAppView {
                 "topbar-toggle-theme",
                 p,
                 if is_dark { IconName::Sun } else { IconName::Moon },
-                Some("切换深浅色主题 (Ctrl+D)".into()),
+                Some(loc.tr("切换深浅色主题 (Ctrl+D)", "Toggle Dark / Light (Ctrl+D)").into()),
                 false,
                 cx.listener(|this, _, _, cx| {
                     let next = this.ui_prefs.theme.toggled_mode_pair();
@@ -916,10 +1355,10 @@ impl PreenAppView {
                 p,
                 WindowChromeTone::Standard,
                 WindowChromeLabels {
-                    minimize: "最小化",
-                    maximize: "最大化",
-                    restore: "向下还原",
-                    close: "关闭",
+                    minimize: loc.tr("最小化", "Minimize"),
+                    maximize: loc.tr("最大化", "Maximize"),
+                    restore: loc.tr("向下还原", "Restore"),
+                    close: loc.tr("关闭", "Close"),
                 },
                 window.is_window_active(),
                 window.is_maximized(),
@@ -931,7 +1370,7 @@ impl PreenAppView {
             )
         });
 
-        unified_topbar(p, self.active_view.title(), actions, csd_controls)
+        unified_topbar(p, self.active_view.title_localized(loc), actions, csd_controls)
     }
 }
 
@@ -1068,7 +1507,9 @@ impl Render for PreenAppView {
             let mods = ev.keystroke.modifiers;
             if key == "escape" {
                 if this.active_modal.is_some() {
-                    this.close_modal(window, cx);
+                    if !this.runtime.submitting_git_import {
+                        this.close_modal(window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }

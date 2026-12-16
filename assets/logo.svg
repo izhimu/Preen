@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">Preen</title>
+  <desc id="description">Faceted Amethyst feather-prism crystal with aquamarine protocol nodes on a deep obsidian-amethyst tile.</desc>
+  <defs>
+    <clipPath id="surface-clip">
+      <path d="M 72 8 L 184 8 C 226 8 248 30 248 72 L 248 184 C 248 226 226 248 184 248 L 72 248 C 30 248 8 226 8 184 L 8 72 C 8 30 30 8 72 8 Z"/>
+    </clipPath>
+    <linearGradient id="surface" x1="20" y1="8" x2="236" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#241E3A"/>
+      <stop offset="55%" stop-color="#151724"/>
+      <stop offset="100%" stop-color="#0D0F16"/>
+    </linearGradient>
+    <radialGradient id="surface-glow" cx="128" cy="82" r="134" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B396FF" stop-opacity="0.38"/>
+      <stop offset="60%" stop-color="#5B3CC4" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0D0F16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="surface-rim" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="45%" stop-color="#C4ADFF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#5B3CC4" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="plume-left" x1="68" y1="46" x2="136" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAF8FF"/>
+      <stop offset="48%" stop-color="#D7C6FF"/>
+      <stop offset="100%" stop-color="#8F6CEB"/>
+    </linearGradient>
+    <linearGradient id="plume-right" x1="124" y1="54" x2="196" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C4ADFF"/>
+      <stop offset="55%" stop-color="#7B56DB"/>
+      <stop offset="100%" stop-color="#4A2EA8"/>
+    </linearGradient>
+    <linearGradient id="aqua-link" x1="72" y1="154" x2="188" y2="198" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7CE8EE"/>
+      <stop offset="100%" stop-color="#2BB5C0"/>
+    </linearGradient>
+    <filter id="gem-shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="10" stdDeviation="7" flood-color="#060711" flood-opacity="0.60"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#surface-clip)">
+    <rect x="0" y="0" width="256" height="256" fill="url(#surface)"/>
+    <rect x="0" y="0" width="256" height="256" fill="url(#surface-glow)"/>
+    <path d="M 72 8 L 184 8 C 226 8 248 30 248 72 L 248 184 C 248 226 226 248 184 248 L 72 248 C 30 248 8 226 8 184 L 8 72 C 8 30 30 8 72 8 Z" fill="none" stroke="url(#surface-rim)" stroke-width="3.5"/>
+  </g>
+
+  <g filter="url(#gem-shadow)">
+    <!-- Aquamarine multi-client connection orbit -->
+    <path d="M 64 176 C 96 196 160 196 192 176" fill="none" stroke="url(#aqua-link)" stroke-width="5.5" stroke-linecap="round" stroke-opacity="0.88"/>
+    <circle cx="64" cy="176" r="7.5" fill="#56D4DC"/>
+    <circle cx="192" cy="176" r="7.5" fill="#56D4DC"/>
+    <circle cx="128" cy="204" r="8.5" fill="#7CE8EE"/>
+
+    <!-- Faceted Amethyst Feather-Prism Core -->
+    <path d="M 128 38 L 76 106 L 98 168 L 128 184 Z" fill="url(#plume-left)"/>
+    <path d="M 128 38 L 180 106 L 158 168 L 128 184 Z" fill="url(#plume-right)"/>
+    <!-- Crisp internal facet lines -->
+    <path d="M 76 106 L 128 122 L 180 106" fill="none" stroke="#FFFFFF" stroke-opacity="0.46" stroke-width="2"/>
+    <path d="M 90 142 L 128 154 L 166 142" fill="none" stroke="#E9DFFF" stroke-opacity="0.34" stroke-width="1.8"/>
+    <path d="M 128 38 L 128 204" fill="none" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="2.5" stroke-linecap="round"/>
+  </g>
+</svg>

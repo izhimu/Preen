@@ -1,4 +1,4 @@
-//! Persisted UI preferences (`ui.toml`) and reactive workbench view state.
+//! Persisted UI preferences (`ui.toml`), bilingual `UiLocale`, and reactive workbench view state.
 
 use std::{collections::BTreeMap, fs, ops::RangeInclusive};
 
@@ -33,11 +33,49 @@ fn default_height() -> u32 {
     DEFAULT_WINDOW_HEIGHT
 }
 
+/// Supported UI display languages (`简体中文` / `English`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum UiLocale {
+    #[default]
+    #[serde(rename = "zh-CN", alias = "zh", alias = "zh_cn")]
+    ZhCn,
+    #[serde(rename = "en-US", alias = "en", alias = "en_us")]
+    EnUs,
+}
+
+impl UiLocale {
+    pub const ALL: [Self; 2] = [Self::ZhCn, Self::EnUs];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ZhCn => 0,
+            Self::EnUs => 1,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+
+    #[inline]
+    pub const fn tr(self, zh: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::ZhCn => zh,
+            Self::EnUs => en,
+        }
+    }
+}
+
 /// Persisted desktop UI preferences (`~/.config/preen/ui.toml`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct UiPreferences {
     #[serde(default)]
     pub theme: PreenTheme,
+    #[serde(default)]
+    pub locale: UiLocale,
     #[serde(default = "default_zoom")]
     pub zoom_percent: u16,
     #[serde(default = "default_true")]
@@ -54,6 +92,7 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             theme: PreenTheme::PreenDark,
+            locale: UiLocale::ZhCn,
             zoom_percent: 100,
             window_blur: true,
             reduce_motion: false,
@@ -111,11 +150,11 @@ impl PrimaryView {
         }
     }
 
-    pub const fn title(self) -> &'static str {
+    pub const fn title_localized(self, loc: UiLocale) -> &'static str {
         match self {
-            Self::Overview => "总览",
+            Self::Overview => loc.tr("总览", "Overview"),
             Self::Skills => "Skills",
-            Self::Mcp => "MCP 服务",
+            Self::Mcp => loc.tr("MCP 服务", "MCP Servers"),
         }
     }
 }
@@ -127,13 +166,15 @@ pub enum SettingsCategory {
     Appearance,
     MountAndBackup,
     AgentPaths,
+    Updates,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::Appearance,
         Self::MountAndBackup,
         Self::AgentPaths,
+        Self::Updates,
     ];
 
     pub const fn index(self) -> usize {
@@ -141,6 +182,7 @@ impl SettingsCategory {
             Self::Appearance => 0,
             Self::MountAndBackup => 1,
             Self::AgentPaths => 2,
+            Self::Updates => 3,
         }
     }
 }
@@ -164,11 +206,11 @@ impl SkillListFilter {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label_localized(self, loc: UiLocale) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Enabled => "已启用",
-            Self::Disabled => "未启用",
+            Self::All => loc.tr("全部", "All"),
+            Self::Enabled => loc.tr("已启用", "Enabled"),
+            Self::Disabled => loc.tr("未启用", "Disabled"),
         }
     }
 }
@@ -192,9 +234,9 @@ impl McpListFilter {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label_localized(self, loc: UiLocale) -> &'static str {
         match self {
-            Self::All => "全部",
+            Self::All => loc.tr("全部", "All"),
             Self::Stdio => "Stdio",
             Self::Remote => "HTTP / SSE",
         }
@@ -213,7 +255,18 @@ impl McpListFilter {
 pub enum SkillModalMode {
     #[default]
     ImportLocal,
+    ImportGit,
     CreateNew,
+}
+
+impl SkillModalMode {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ImportLocal => 0,
+            Self::ImportGit => 1,
+            Self::CreateNew => 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +274,7 @@ pub enum ActiveModal {
     Settings,
     AgentBatch(AgentId),
     SkillCreateOrImport,
+    SkillEditMeta { skill_id: String },
     McpEditor { editing_id: Option<String> },
     ConfirmDeleteSkill { skill_id: String },
     ConfirmDeleteMcp { server_id: String },
@@ -228,6 +282,7 @@ pub enum ActiveModal {
 
 pub struct RuntimeState {
     pub scan_report: HostScanReport,
+    pub host_fingerprint: u64,
     pub selected_skill: Option<String>,
     pub selected_mcp: Option<String>,
     pub skill_filter: SkillListFilter,
@@ -235,6 +290,8 @@ pub struct RuntimeState {
     pub reveal_mcp_secrets: bool,
     pub probing_mcp: Option<String>,
     pub probe_reports: BTreeMap<String, McpProbeReport>,
+    pub pulling_git_skill: Option<String>,
+    pub submitting_git_import: bool,
     pub settings_category: SettingsCategory,
     pub theme_filter: ThemeFilter,
     pub skill_modal_mode: SkillModalMode,

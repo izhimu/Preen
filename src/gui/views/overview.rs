@@ -1,4 +1,4 @@
-//! View 1: Overview (`总览`) — Amethyst-glow Hero with flat inline KPI strip and 2x2 Host Agent cards.
+//! View 1: Overview (`总览`) — Amethyst-glow Hero with flat inline KPI strip and 2-column Host Agent cards.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 use perch_ui::{
@@ -14,7 +14,7 @@ use perch_ui::{
 use crate::{
     core::{apply::AgentScanSummary, model::AgentId},
     gui::{
-        state::{ActiveModal, PrimaryView},
+        state::{ActiveModal, PrimaryView, UiLocale},
         views::PreenAppView,
     },
 };
@@ -27,6 +27,7 @@ impl PreenAppView {
         pulse: Option<f32>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let loc = self.ui_prefs.locale;
         let skill_count = self.config.skills.len();
         let mcp_count = self.config.mcp_servers.len();
         let detected_agents = self
@@ -39,24 +40,44 @@ impl PreenAppView {
         let total_unmanaged = self.runtime.scan_report.total_unmanaged;
 
         let metrics: Vec<(SharedString, SharedString)> = vec![
-            (skill_count.to_string().into(), "已纳管 Skills".into()),
-            (mcp_count.to_string().into(), "已纳管 MCP".into()),
+            (
+                skill_count.to_string().into(),
+                loc.tr("已纳管 Skills", "Managed Skills").into(),
+            ),
+            (
+                mcp_count.to_string().into(),
+                loc.tr("已纳管 MCP", "Managed MCPs").into(),
+            ),
             (
                 format!("{detected_agents}/{}", AgentId::ALL.len()).into(),
-                "已就绪客户端".into(),
+                loc.tr("已就绪客户端", "Clients Ready").into(),
             ),
-            (total_unmanaged.to_string().into(), "外部未纳管".into()),
+            (
+                total_unmanaged.to_string().into(),
+                loc.tr("外部未纳管", "Unmanaged").into(),
+            ),
         ];
 
         let (eyebrow_dot, eyebrow_text) = if total_unmanaged > 0 {
             (
                 p.warning,
-                format!("检测到 {total_unmanaged} 项外部未纳管配置，可按需一键收编"),
+                match loc {
+                    UiLocale::ZhCn => {
+                        format!("检测到 {total_unmanaged} 项外部未纳管配置，可按需一键收编")
+                    }
+                    UiLocale::EnUs => {
+                        format!("{total_unmanaged} external unmanaged items detected — adopt anytime")
+                    }
+                },
             )
         } else {
             (
                 p.success_bright,
-                "所有已纳管 Skills 与 MCP 均处于原位直连就绪态".to_string(),
+                loc.tr(
+                    "所有已纳管 Skills 与 MCP 均处于原位直连就绪态",
+                    "All managed Skills and MCP servers are linked in-place and ready",
+                )
+                .to_string(),
             )
         };
 
@@ -100,15 +121,19 @@ impl PreenAppView {
                                     .text_size(ui_length(20.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.text.to_hsla())
-                                    .child("本地 Skills 与 MCP 服务集中管理"),
+                                    .child(loc.tr(
+                                        "本地 Skills 与 MCP 服务集中管理",
+                                        "Unified Local Skills & MCP Hub",
+                                    )),
                             )
                             .child(
                                 div()
                                     .text_size(ui_length(12.5))
                                     .text_color(p.muted.to_hsla())
-                                    .child(
+                                    .child(loc.tr(
                                         "一处维护资产，针对各客户端拨动开关即刻生效，零后台流量代理。",
-                                    ),
+                                        "Maintain once, toggle per client in-place with zero runtime traffic proxy.",
+                                    )),
                             ),
                     )
                     .child(
@@ -120,7 +145,7 @@ impl PreenAppView {
                                 row.child(button(
                                     "hero-import-all-unmanaged",
                                     p,
-                                    "一键收编未纳管",
+                                    loc.tr("一键收编未纳管", "Adopt Unmanaged"),
                                     ButtonVariant::Primary,
                                     ButtonSize::Small,
                                     Some(IconName::Download),
@@ -135,7 +160,7 @@ impl PreenAppView {
                             .child(button(
                                 "hero-rescan-agents",
                                 p,
-                                "重新扫描",
+                                loc.tr("重新扫描", "Rescan"),
                                 if total_unmanaged > 0 {
                                     ButtonVariant::Outline
                                 } else {
@@ -155,7 +180,7 @@ impl PreenAppView {
             .child(div().w_full().h(px(1.0)).bg(p.border_subtle.alpha(0.75)))
             .child(inline_kpi_strip(p, &metrics));
 
-        // 2x2 Host Agent cards
+        // 2-column Host Agent cards
         let summaries = self.runtime.scan_report.agents.clone();
         let mut agent_grid = div().w_full().flex().flex_col().gap(ui_length(14.0));
         for pair in summaries.chunks(2) {
@@ -194,13 +219,16 @@ impl PreenAppView {
                             .text_size(ui_length(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text.to_hsla())
-                            .child("本机客户端状态"),
+                            .child(loc.tr("本机客户端状态", "Local AI Clients")),
                     )
                     .child(
                         div()
                             .text_size(ui_length(12.0))
                             .text_color(p.subtle_text.to_hsla())
-                            .child("点击「配置启停」可针对单个客户端批量开关全部资产"),
+                            .child(loc.tr(
+                                "点击「配置启停」可针对单个客户端批量开关全部资产",
+                                "Click Configure to batch-toggle all assets for a single client",
+                            )),
                     ),
             )
             .child(agent_grid)
@@ -212,6 +240,7 @@ impl PreenAppView {
         summary: &AgentScanSummary,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let loc = self.ui_prefs.locale;
         let agent = summary.agent;
         let unmanaged_count = summary.unmanaged_skills.len() + summary.unmanaged_mcps.len();
         let dot_color = if summary.detected {
@@ -219,9 +248,12 @@ impl PreenAppView {
         } else {
             p.subtle_text
         };
-        let status_text = if summary.detected { "已就绪" } else { "未检出" };
+        let status_text = if summary.detected {
+            loc.tr("已就绪", "Ready")
+        } else {
+            loc.tr("未检出", "Not Found")
+        };
 
-        // Collect active managed Skills & MCPs enabled on this Agent (capped at 6 pills for clean L2 density)
         let active_skills: Vec<String> = self
             .config
             .skills
@@ -324,6 +356,19 @@ impl PreenAppView {
             );
         }
 
+        let count_line = match loc {
+            UiLocale::ZhCn => format!(
+                "已启用 {} 项 Skills · {} 项 MCP 服务",
+                active_skills.len(),
+                active_mcps.len()
+            ),
+            UiLocale::EnUs => format!(
+                "{} Skills · {} MCP servers active",
+                active_skills.len(),
+                active_mcps.len()
+            ),
+        };
+
         let body = div()
             .w_full()
             .p(ui_length(18.0))
@@ -374,17 +419,13 @@ impl PreenAppView {
                                 div()
                                     .text_size(ui_length(12.0))
                                     .text_color(p.muted.to_hsla())
-                                    .child(format!(
-                                        "已启用 {} 项 Skills · {} 项 MCP 服务",
-                                        active_skills.len(),
-                                        active_mcps.len()
-                                    )),
+                                    .child(count_line),
                             ),
                     )
                     .child(button(
                         SharedString::from(format!("agent-batch-open-{}", agent.as_str())),
                         p,
-                        "配置启停",
+                        loc.tr("配置启停", "Configure"),
                         ButtonVariant::Outline,
                         ButtonSize::Small,
                         Some(IconName::Sliders),
@@ -401,7 +442,7 @@ impl PreenAppView {
                 div()
                     .text_size(ui_length(12.0))
                     .text_color(p.subtle_text.to_hsla())
-                    .child("暂未在此客户端启用托管资产")
+                    .child(loc.tr("暂未在此客户端启用托管资产", "No managed assets enabled yet"))
                     .into_any_element()
             } else {
                 div()
@@ -413,6 +454,10 @@ impl PreenAppView {
                     .into_any_element()
             })
             .when(unmanaged_count > 0, |col| {
+                let unmanaged_msg = match loc {
+                    UiLocale::ZhCn => format!("发现 {unmanaged_count} 项外部未纳管条目"),
+                    UiLocale::EnUs => format!("{unmanaged_count} external unmanaged items"),
+                };
                 col.child(
                     div()
                         .w_full()
@@ -433,13 +478,13 @@ impl PreenAppView {
                                     div()
                                         .text_size(ui_length(11.8))
                                         .text_color(p.muted.to_hsla())
-                                        .child(format!("发现 {unmanaged_count} 项外部未纳管条目")),
+                                        .child(unmanaged_msg),
                                 ),
                         )
                         .child(button(
                             SharedString::from(format!("agent-import-unmanaged-{}", agent.as_str())),
                             p,
-                            "收编",
+                            loc.tr("收编", "Adopt"),
                             ButtonVariant::Ghost,
                             ButtonSize::Small,
                             Some(IconName::Download),

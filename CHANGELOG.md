@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.1.0
+
+- **7-Client Non-Destructive Skills & MCP Engine**: Unified local management across **Claude Code**, **Codex CLI**, **Gemini CLI**, **Cursor**, **Windsurf**, **OpenCode**, and **Cline (VS Code)** with format-preserving AST/order-preserving in-place config writes (`toml_edit` for TOML, `preserve_order` for JSON), ownership ledger (`state.json`), and pre-write rolling backups (`backups/<agent>/`) with one-click snapshot restoration.
+- **Local & Git / GitHub Skills Lifecycle**: Import local `SKILL.md` folders (with native OS folder picker), clone directly from Git repositories or GitHub subdirectory tree URLs (`owner/repo/tree/branch/subpath`), pull upstream commit updates in one click, open skill directories in external editors, and mount across clients via symlink-first (with Windows atomic directory copy fallback).
+- **On-Demand MCP Handshake & Context Token Probing**: Live JSON-RPC `initialize` + `tools/list` probing (`preen doctor` and desktop Probe button) across `stdio`, `Streamable HTTP`, and `HTTP SSE` servers with latency measurement, tool listing, and system-prompt Schema Token overhead estimation.
+- **Amethyst GPUI Desktop Workbench**: Frameless cross-platform desktop UI built on `perch-ui` featuring Preen's exclusive **Amethyst** dark/light brand themes + 8 neutral IDE themes, bilingual **简体中文 / English** live switching, 3-view full-height navigation (`Overview`, `Skills`, `MCP Servers`), whole-card clickable Fitts's-law switches, background live file drift detection, and the unified `920×640px` Master-Detail Settings Workbench with SHA-256 verified self-update.
+- **Headless CLI & Bundled AI Skill**: Complete `--json` CLI (`preen scan`, `preen skill`, `preen mcp`, `preen doctor`, `preen update`) supporting `--no-default-features` headless builds, paired with bundled `skills/preen/SKILL.md`.

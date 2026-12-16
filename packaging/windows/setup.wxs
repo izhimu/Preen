@@ -1,0 +1,12 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Name="Preen" Manufacturer="Preen" Version="$(var.Version)"
+          UpgradeCode="F8B24E61-9A3C-4D7E-8C1B-5E9D3A7F2C40">
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" LicenseUrl="" SuppressOptionsUI="yes" />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage SourceFile="$(var.Msi)" Compressed="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

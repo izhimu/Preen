@@ -1,11 +1,12 @@
-//! View 2: Skills Studio — Left `276px` searchable 2-line list + Right detail workbench with
-//! 2x2 Fitts's-law whole-card per-Agent instant switches and `console_bg` `SKILL.md` preview.
+//! View 2: Skills Studio — Left `282px` searchable 2-line list + Right detail workbench with
+//! 2-column Fitts's-law whole-card per-Agent instant switches, Git pull update, open in system
+//! folder/editor, metadata edit, and `console_bg` `SKILL.md` preview.
 
 use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*, px};
 use perch_ui::{
     IconName, ThemePalette,
     components::{
-        ButtonSize, ButtonVariant, button, empty_state, ergonomic_switch_tile,
+        ButtonSize, ButtonVariant, button, button_with_spinner, empty_state, ergonomic_switch_tile,
         segmented_pill_group, segmented_pill_item_sized, surface_card,
     },
     motion::with_focus_visible,
@@ -29,7 +30,13 @@ impl PreenAppView {
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let query = self.skill_search_input.read(cx).text().trim().to_ascii_lowercase();
+        let loc = self.ui_prefs.locale;
+        let query = self
+            .skill_search_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_ascii_lowercase();
         let filter = self.runtime.skill_filter;
 
         let all_inspected: Vec<SkillInspection> = self
@@ -79,7 +86,7 @@ impl PreenAppView {
                 segmented_pill_item_sized(
                     p,
                     ("skill-filter-pill", f.index()),
-                    f.label(),
+                    f.label_localized(loc),
                     None,
                     filter == f,
                     None,
@@ -146,9 +153,12 @@ impl PreenAppView {
                             .text_size(ui_length(12.0))
                             .text_color(p.subtle_text.to_hsla())
                             .child(if self.config.skills.is_empty() {
-                                "暂无已纳管的技能，点击右上角「导入 / 新建」或运行扫描。"
+                                loc.tr(
+                                    "暂无已纳管的技能，点击右上角「导入 / 新建」或运行扫描。",
+                                    "No managed skills yet. Click Import / New or run a scan.",
+                                )
                             } else {
-                                "没有匹配筛选条件的技能。"
+                                loc.tr("没有匹配筛选条件的技能。", "No skills match the current filter.")
                             })
                             .into_any_element()
                     } else {
@@ -181,8 +191,11 @@ impl PreenAppView {
                     .child(empty_state(
                         p,
                         IconName::FileText,
-                        "集中管理本地 SKILL.md 技能包",
-                        "导入现有技能目录或新建模板后，可在此针对 Claude Code、Codex、Gemini CLI 与 Cursor 一键挂载软链。",
+                        loc.tr("集中管理本地与 Git SKILL.md 技能包", "Manage Local & Git SKILL.md Packages"),
+                        loc.tr(
+                            "支持导入本地目录、从 GitHub 仓库拉取或新建模板，并针对 7 大客户端一键挂载软链。",
+                            "Import local folders, pull from GitHub repositories, or create templates and mount across 7 AI clients.",
+                        ),
                     ))
                     .into_any_element(),
             });
@@ -190,7 +203,6 @@ impl PreenAppView {
         div().w_full().h_full().flex().child(left_rail).child(right_detail)
     }
 
-    /// Strict 2-line density cap list row (Line 1: Name + enabled count pill; Line 2: 1-line summary).
     fn render_skill_list_row(
         &self,
         p: &ThemePalette,
@@ -301,20 +313,26 @@ impl PreenAppView {
         info: &SkillInspection,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let loc = self.ui_prefs.locale;
         let skill_id_for_del = info.id.clone();
+        let skill_id_for_edit = info.id.clone();
+        let skill_id_for_git = info.id.clone();
+        let dir_for_open = info.resolved_dir.clone();
         let dir_str = info.resolved_dir.display().to_string();
         let short_dir = self.paths.shorten_home(&info.resolved_dir);
+        let is_git = info.source_kind == "git";
+        let is_pulling = self.runtime.pulling_git_skill.as_deref() == Some(info.id.as_str());
 
-        // L1 Primary Focus: 2x2 whole-card ergonomic Agent switches
+        // L1 Primary Focus: 2-column whole-card ergonomic Agent switches
         let mut agent_matrix = div().w_full().flex().flex_col().gap(ui_length(10.0));
         for pair in AgentId::ALL.chunks(2) {
             let mut row = div().w_full().flex().gap(ui_length(10.0));
             for &agent in pair {
                 let is_on = info.agents.contains(&agent);
                 let subtitle = if is_on {
-                    "已启用 · 技能已挂载"
+                    loc.tr("已启用 · 技能已挂载", "Enabled · Skill mounted")
                 } else {
-                    "未启用 · 点击立即挂载"
+                    loc.tr("未启用 · 点击立即挂载", "Disabled · Click to mount")
                 };
                 let sid = info.id.clone();
                 row = row.child(
@@ -335,14 +353,33 @@ impl PreenAppView {
                         )),
                 );
             }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
+            }
             agent_matrix = agent_matrix.child(row);
         }
 
-        let tag_chips: Vec<AnyElement> = info
-            .tags
-            .iter()
-            .take(5)
-            .map(|t| {
+        let mut tag_chips: Vec<AnyElement> = Vec::new();
+        if is_git {
+            let git_badge_text = match &info.git_commit {
+                Some(sha) if !sha.is_empty() => format!("Git · {}", &sha[..sha.len().min(7)]),
+                _ => "Git".to_string(),
+            };
+            tag_chips.push(
+                div()
+                    .px(ui_length(8.0))
+                    .py(ui_length(2.5))
+                    .rounded(ui_length(5.5))
+                    .bg(p.accent.alpha(0.14))
+                    .text_size(ui_length(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.accent.to_hsla())
+                    .child(git_badge_text)
+                    .into_any_element(),
+            );
+        }
+        for t in info.tags.iter().take(5) {
+            tag_chips.push(
                 div()
                     .px(ui_length(8.0))
                     .py(ui_length(2.5))
@@ -351,12 +388,13 @@ impl PreenAppView {
                     .text_size(ui_length(11.0))
                     .text_color(p.muted.to_hsla())
                     .child(t.clone())
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
 
         let body_preview = if info.markdown_body.is_empty() {
-            "（SKILL.md 暂无正文内容）".to_string()
+            loc.tr("（SKILL.md 暂无正文内容）", "(SKILL.md body is empty)")
+                .to_string()
         } else {
             info.markdown_body
                 .lines()
@@ -379,13 +417,14 @@ impl PreenAppView {
                     .border_b_1()
                     .border_color(p.border_subtle.to_hsla())
                     .flex()
+                    .flex_wrap()
                     .items_start()
                     .justify_between()
                     .gap(ui_length(16.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(ui_length(220.0))
                             .flex()
                             .flex_col()
                             .gap(ui_length(6.0))
@@ -411,23 +450,79 @@ impl PreenAppView {
                                     .child(info.summary.clone()),
                             ),
                     )
-                    .child(button(
-                        "skill-detail-delete-btn",
-                        p,
-                        "移除",
-                        ButtonVariant::Outline,
-                        ButtonSize::Small,
-                        Some(IconName::Trash),
-                        false,
-                        false,
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            this.active_modal = Some(ActiveModal::ConfirmDeleteSkill {
-                                skill_id: skill_id_for_del.clone(),
-                            });
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(ui_length(8.0))
+                            .when(is_git, |row| {
+                                row.child(button_with_spinner(
+                                    "skill-detail-git-pull-btn",
+                                    p,
+                                    if is_pulling {
+                                        loc.tr("更新中…", "Pulling…")
+                                    } else {
+                                        loc.tr("拉取更新", "Pull Update")
+                                    },
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Small,
+                                    Some(IconName::Refresh),
+                                    is_pulling,
+                                    false,
+                                    is_pulling,
+                                    None,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.trigger_git_skill_pull(skill_id_for_git.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .child(button(
+                                "skill-detail-open-dir-btn",
+                                p,
+                                loc.tr("打开目录", "Open Folder"),
+                                ButtonVariant::Outline,
+                                ButtonSize::Small,
+                                Some(IconName::FolderOpen),
+                                false,
+                                !info.exists_on_disk,
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_path_in_system(&dir_for_open, cx);
+                                }),
+                            ))
+                            .child(button(
+                                "skill-detail-edit-meta-btn",
+                                p,
+                                loc.tr("编辑", "Edit"),
+                                ButtonVariant::Outline,
+                                ButtonSize::Small,
+                                Some(IconName::Edit),
+                                false,
+                                false,
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_skill_edit_meta(&skill_id_for_edit, cx);
+                                }),
+                            ))
+                            .child(button(
+                                "skill-detail-delete-btn",
+                                p,
+                                loc.tr("移除", "Remove"),
+                                ButtonVariant::Outline,
+                                ButtonSize::Small,
+                                Some(IconName::Trash),
+                                false,
+                                false,
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.active_modal = Some(ActiveModal::ConfirmDeleteSkill {
+                                        skill_id: skill_id_for_del.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
             )
             // L1 Core Focus: Instant Per-Agent Switches
             .child(surface_card(
@@ -451,18 +546,21 @@ impl PreenAppView {
                                     .text_size(ui_length(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text.to_hsla())
-                                    .child("客户端启用状态"),
+                                    .child(loc.tr("客户端启用状态", "Client Enablement")),
                             )
                             .child(
                                 div()
                                     .text_size(ui_length(11.5))
                                     .text_color(p.subtle_text.to_hsla())
-                                    .child("点击整张卡片即刻挂载或卸载"),
+                                    .child(loc.tr(
+                                        "点击整张卡片即刻挂载或卸载",
+                                        "Click the entire tile to mount or unmount immediately",
+                                    )),
                             ),
                     )
                     .child(agent_matrix),
             ))
-            // L3 Technical Recess: Storage Path, Ancillary Files & SKILL.md Body
+            // L3 Technical Recess: Storage Path, Upstream Git Repo, Ancillary Files & SKILL.md Body
             .child(
                 div()
                     .w_full()
@@ -494,7 +592,7 @@ impl PreenAppView {
                             .child(button(
                                 "skill-copy-dir-btn",
                                 p,
-                                "复制路径",
+                                loc.tr("复制路径", "Copy Path"),
                                 ButtonVariant::Ghost,
                                 ButtonSize::Small,
                                 Some(IconName::Copy),
@@ -505,17 +603,37 @@ impl PreenAppView {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         dir_str.clone(),
                                     ));
-                                    this.show_toast("已复制技能目录路径", cx);
+                                    let msg = this
+                                        .ui_prefs
+                                        .locale
+                                        .tr("已复制技能目录路径", "Copied skill folder path");
+                                    this.show_toast(msg, cx);
                                 }),
                             )),
                     )
+                    .when_some(info.git_repo.clone(), |col, repo_url| {
+                        let sub = info
+                            .git_subpath
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default();
+                        col.child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(ui_length(11.5))
+                                .text_color(p.muted.to_hsla())
+                                .truncate()
+                                .child(format!("Upstream: {repo_url}{sub}")),
+                        )
+                    })
                     .when(!info.ancillary_files.is_empty(), |col| {
+                        let prefix = loc.tr("附属资源", "Files");
                         col.child(
                             div()
                                 .text_size(ui_length(11.5))
                                 .text_color(p.muted.to_hsla())
                                 .child(format!(
-                                    "附属资源（{}）：{}",
+                                    "{prefix}（{}）：{}",
                                     info.ancillary_files.len(),
                                     info.ancillary_files.join(" · ")
                                 )),

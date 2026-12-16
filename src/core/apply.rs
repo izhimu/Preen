@@ -14,7 +14,9 @@ use crate::{
     core::{
         model::{AgentId, McpServerEntry},
         registry::{OwnershipLedger, PreenConfig},
-        skill_store::{import_local_skill_dir, inspect_skill, remove_stored_skill},
+        skill_store::{
+            import_local_skill_dir, inspect_skill, refresh_git_skill_files, remove_stored_skill,
+        },
     },
     platform::{
         PreenPaths, mount_skill_directory, unmount_skill_directory, validate_safe_slug,
@@ -127,6 +129,39 @@ pub fn delete_managed_skill(
     ledger.save(paths)?;
     config.save(paths)?;
     Ok(())
+}
+
+/// Pulls the latest upstream commit for a Git-backed Skill and refreshes any copied Agent mounts.
+pub fn update_managed_git_skill(
+    paths: &PreenPaths,
+    config: &mut PreenConfig,
+    ledger: &OwnershipLedger,
+    skill_id: &str,
+) -> Result<Option<String>> {
+    validate_safe_slug(skill_id)?;
+    let policy = config.settings.mount_policy;
+    let mut entry = config
+        .skills
+        .get(skill_id)
+        .cloned()
+        .with_context(|| format!("未找到已纳管的技能 `{skill_id}`"))?;
+    let updated_sha = refresh_git_skill_files(paths, skill_id, &mut entry)?;
+    if updated_sha.is_some() {
+        let info = inspect_skill(paths, skill_id, &entry);
+        for &agent in &entry.agents {
+            let target_path = adapter_for(agent).skills_dir(paths).join(skill_id);
+            let is_symlink = fs::symlink_metadata(&target_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_symlink {
+                let owned = ledger.owns_skill(agent, skill_id) || entry.agents.contains(&agent);
+                mount_skill_directory(&info.resolved_dir, &target_path, skill_id, policy, owned)?;
+            }
+        }
+        config.skills.insert(skill_id.to_owned(), entry);
+        config.save(paths)?;
+    }
+    Ok(updated_sha)
 }
 
 /// Adds or updates a managed MCP server definition and immediately synchronizes all affected Agents.

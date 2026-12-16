@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Preen
+Comment=Local AI Skills and MCP server manager
+Exec=/usr/bin/preen
+Icon=dev.preen.desktop
+StartupWMClass=dev.preen.desktop
+Terminal=false
+Categories=Development;Utility;

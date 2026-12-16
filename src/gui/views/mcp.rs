@@ -63,13 +63,14 @@ impl PreenAppView {
             .as_ref()
             .and_then(|id| filtered.iter().find(|(k, _)| k == id));
 
+        let loc = self.ui_prefs.locale;
         let filter_pills: Vec<AnyElement> = McpListFilter::ALL
             .into_iter()
             .map(|f| {
                 segmented_pill_item_sized(
                     p,
                     ("mcp-filter-pill", f.index()),
-                    f.label(),
+                    f.label_localized(loc),
                     None,
                     filter == f,
                     None,
@@ -324,16 +325,17 @@ impl PreenAppView {
         let endpoint_text = entry.endpoint_summary();
         let endpoint_copy = endpoint_text.clone();
 
-        // L1 Primary Focus: 2x2 whole-card ergonomic Agent switches
+        let loc = self.ui_prefs.locale;
+        // L1 Primary Focus: 2-column whole-card ergonomic Agent switches
         let mut agent_matrix = div().w_full().flex().flex_col().gap(ui_length(10.0));
         for pair in AgentId::ALL.chunks(2) {
             let mut row = div().w_full().flex().gap(ui_length(10.0));
             for &agent in pair {
                 let is_on = entry.agents.contains(&agent);
                 let subtitle = if is_on {
-                    "已启用 · 原生配置已写入"
+                    loc.tr("已启用 · 原生配置已写入", "Enabled · Written in-place")
                 } else {
-                    "未启用 · 点击立即接入"
+                    loc.tr("未启用 · 点击立即接入", "Disabled · Click to connect")
                 };
                 let sid = server_id.to_owned();
                 row = row.child(
@@ -353,6 +355,9 @@ impl PreenAppView {
                             }),
                         )),
                 );
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
             }
             agent_matrix = agent_matrix.child(row);
         }
@@ -432,7 +437,11 @@ impl PreenAppView {
                             .child(button_with_spinner(
                                 "mcp-detail-probe-btn",
                                 p,
-                                if is_probing { "探测中…" } else { "握手自检" },
+                                if is_probing {
+                                    loc.tr("探测中…", "Probing…")
+                                } else {
+                                    loc.tr("握手自检", "Probe")
+                                },
                                 ButtonVariant::Outline,
                                 ButtonSize::Small,
                                 Some(IconName::Pulse),
@@ -447,7 +456,7 @@ impl PreenAppView {
                             .child(button(
                                 "mcp-detail-edit-btn",
                                 p,
-                                "编辑",
+                                loc.tr("编辑", "Edit"),
                                 ButtonVariant::Outline,
                                 ButtonSize::Small,
                                 Some(IconName::Edit),
@@ -461,7 +470,7 @@ impl PreenAppView {
                             .child(button(
                                 "mcp-detail-del-btn",
                                 p,
-                                "移除",
+                                loc.tr("移除", "Remove"),
                                 ButtonVariant::Outline,
                                 ButtonSize::Small,
                                 Some(IconName::Trash),

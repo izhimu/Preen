@@ -1,8 +1,8 @@
-//! Command-line interface for Preen (`preen`, `preen scan`, `preen skill`, `preen mcp`, `preen doctor`).
+//! Command-line interface for Preen (`preen`, `preen scan`, `preen skill`, `preen mcp`,
+//! `preen doctor`, `preen update`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -14,19 +14,21 @@ use crate::{
     core::{
         apply::{
             delete_managed_mcp, delete_managed_skill, scan_host_agents, set_mcp_agents_enabled,
-            set_skill_agents_enabled, upsert_managed_mcp,
+            set_skill_agents_enabled, update_managed_git_skill, upsert_managed_mcp,
         },
         mcp_probe::probe_mcp_server,
         model::{AgentId, McpServerEntry, McpTransport},
         registry::{OwnershipLedger, PreenConfig},
-        skill_store::{create_new_skill, import_local_skill_dir, inspect_skill},
+        skill_store::{create_new_skill, import_git_skill, import_local_skill_dir, inspect_skill},
     },
-    platform::PreenPaths,
+    platform::{PreenPaths, expand_tilde},
+    update::{RELEASES_PAGE, UpdatePhase, Updater},
 };
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "preen",
+    name = "Preen",
+    bin_name = "preen",
     version,
     about = "本地多 AI 客户端 Skills 与 MCP 服务集中管理工具"
 )]
@@ -35,22 +37,31 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Internal capability probe returning exit code 0 when compiled with the native GPUI desktop feature
+    #[arg(long, hide = true)]
+    pub has_gui: bool,
+
+    /// Internal restart handoff flag waiting for the previous desktop process to exit
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true)]
+    pub after_update: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// 扫描本机已安装的 Agent 客户端（Claude Code / Codex / Gemini CLI / Cursor）
+    /// 扫描本机已安装的 Agent 客户端（Claude Code / Codex / Gemini CLI / Cursor / Windsurf / OpenCode / Cline）
     Scan {
         /// 自动将外部未纳管的现有 Skills 与 MCP 服务去重收编至 Preen
         #[arg(long)]
         import: bool,
-        /// 仅针对指定 Agent 扫描或收编（如 claude, codex, gemini, cursor）
+        /// 仅针对指定 Agent 扫描或收编（如 claude, codex, gemini, cursor, windsurf, opencode, cline）
         #[arg(long)]
         agent: Option<String>,
     },
-    /// 管理本地 Skills 技能仓库与按 Agent 启停
+    /// 管理本地与 Git 远程 Skills 技能仓库及按 Agent 启停
     Skill {
         #[command(subcommand)]
         action: SkillCommands,
@@ -68,22 +79,46 @@ pub enum Commands {
         #[arg(long, default_value_t = 8)]
         timeout_secs: u64,
     },
+    /// 检查 GitHub Releases 最新版本或执行应用内升级
+    Update {
+        /// 仅检查是否存在新版本，不下载或替换二进制
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SkillCommands {
-    /// 列出全部已纳管的本地 Skills 及各 Agent 启用状态
+    /// 列出全部已纳管的本地与 Git Skills 及各 Agent 启用状态
     List,
-    /// 导入包含 SKILL.md 的本地目录到 Preen 统一仓库
+    /// 导入包含 SKILL.md 的本地目录或 Git / GitHub 仓库技能
     Import {
-        path: PathBuf,
+        /// 本地目录路径、Git 仓库地址、GitHub 子目录 URL 或 `owner/repo[/subpath]`
+        source: String,
+        /// Git 仓库内的技能子目录路径（当粘贴 GitHub tree URL 时可自动识别）
+        #[arg(long)]
+        subpath: Option<String>,
+        /// Git 分支或标签名（如 main, v0.2.0）
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// 强制按 Git 仓库拉取（当参数同时匹配本地同名路径时使用）
+        #[arg(long)]
+        git: bool,
         #[arg(long)]
         id: Option<String>,
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
-        /// 导入后立即在指定 Agent 上启用（逗号分隔，如 claude,codex）
+        /// 导入后立即在指定 Agent 上启用（逗号分隔，如 claude,codex 或 all）
         #[arg(long)]
         agent: Option<String>,
+    },
+    /// 从上游 Git 仓库拉取最新提交并更新已纳管的远程 Skill
+    Update {
+        /// 指定要更新的 Git Skill 名称（或配合 `--all` 更新全部 Git Skills）
+        name: Option<String>,
+        /// 更新全部 Git 远程源 Skills
+        #[arg(long)]
+        all: bool,
     },
     /// 在统一技能仓库中新建一个标准 SKILL.md 模板
     New {
@@ -139,7 +174,7 @@ pub enum McpCommands {
         /// HTTP 请求头键值对（KEY=VALUE，可重复指定）
         #[arg(long = "header")]
         headers: Vec<String>,
-        /// 新增后立即在指定 Agent 上启用（逗号分隔，如 claude,codex,gemini）
+        /// 新增后立即在指定 Agent 上启用（逗号分隔，如 claude,codex,gemini 或 all）
         #[arg(long)]
         agent: Option<String>,
     },
@@ -163,6 +198,18 @@ pub enum McpCommands {
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+    if cli.has_gui {
+        if cfg!(feature = "gui") {
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+
+    #[cfg(target_os = "linux")]
+    if cli.after_update {
+        crate::update::wait_for_old_desktop()?;
+    }
+
     match cli.command {
         None => launch_default_entry(cli.json),
         Some(cmd) => execute_command(cmd, cli.json),
@@ -222,22 +269,55 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else if items.is_empty() {
-                    println!("当前尚未纳管任何 Skill（可运行 `preen scan --import` 或 `preen skill import <dir>`）。");
+                    println!(
+                        "当前尚未纳管任何 Skill（可运行 `preen scan --import` 或 `preen skill import <dir-or-git-url>`）。"
+                    );
                 } else {
                     for item in items {
                         let agents = format_agents(&item.agents);
-                        println!("• {:<24} [{}] — {}", item.id, agents, item.summary);
+                        let src_badge = if item.source_kind == "git" {
+                            "git"
+                        } else {
+                            "local"
+                        };
+                        println!(
+                            "• {:<24} ({:<5}) [{}] — {}",
+                            item.id, src_badge, agents, item.summary
+                        );
                     }
                 }
             }
             SkillCommands::Import {
-                path,
+                source,
+                subpath,
+                git_ref,
+                git,
                 id,
                 tags,
                 agent,
             } => {
-                let (skill_id, entry) =
-                    import_local_skill_dir(&paths, &path, id.as_deref(), tags)?;
+                let expanded = expand_tilde(&source, &paths.home_dir);
+                let is_git_source = git
+                    || subpath.is_some()
+                    || git_ref.is_some()
+                    || source.starts_with("https://")
+                    || source.starts_with("http://")
+                    || source.starts_with("git@")
+                    || source.starts_with("file://")
+                    || (!expanded.exists() && source.contains('/'));
+
+                let (skill_id, entry) = if is_git_source {
+                    import_git_skill(
+                        &paths,
+                        &source,
+                        subpath.as_deref(),
+                        git_ref.as_deref(),
+                        id.as_deref(),
+                        tags,
+                    )?
+                } else {
+                    import_local_skill_dir(&paths, &expanded, id.as_deref(), tags)?
+                };
                 config.skills.insert(skill_id.clone(), entry);
                 config.save(&paths)?;
                 if let Some(agent_csv) = agent {
@@ -252,6 +332,45 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                     )?;
                 }
                 emit_status(as_json, "imported", &skill_id, &config.skills[&skill_id].agents)?;
+            }
+            SkillCommands::Update { name, all } => {
+                let target_ids: Vec<String> = if all {
+                    config
+                        .skills
+                        .iter()
+                        .filter(|(_, e)| e.source.is_git())
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                } else if let Some(single) = name {
+                    vec![single]
+                } else {
+                    bail!("请指定要更新的 Git Skill 名称，或传入 `--all` 更新全部远程技能");
+                };
+
+                let mut results = Vec::new();
+                for skill_id in target_ids {
+                    let sha = update_managed_git_skill(&paths, &mut config, &ledger, &skill_id)?;
+                    results.push(json!({
+                        "id": skill_id,
+                        "updated": sha.is_some(),
+                        "commit": sha,
+                    }));
+                    if !as_json {
+                        match results.last().and_then(|v| v["commit"].as_str()) {
+                            Some(commit) => {
+                                println!("✓ `{skill_id}` 已更新至最新提交 {commit}");
+                            }
+                            None => {
+                                println!("• `{skill_id}` 当前已是上游最新版本");
+                            }
+                        }
+                    }
+                }
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                } else if results.is_empty() {
+                    println!("当前没有已登记的 Git 远程源 Skill。");
+                }
             }
             SkillCommands::New {
                 id,
@@ -387,6 +506,35 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                 }
             }
         }
+        Commands::Update { check } => {
+            let updater = Updater::default();
+            updater.check()?;
+            let mut snap = updater.snapshot();
+            if !check && snap.phase == UpdatePhase::Available && snap.supported {
+                updater.install()?;
+                snap = updater.snapshot();
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "Preen 当前版本：v{}{}",
+                    snap.current_version,
+                    snap.target_version
+                        .as_deref()
+                        .map(|v| format!(" → 最新版本：v{v}"))
+                        .unwrap_or_default()
+                );
+                if let Some(msg) = &snap.message {
+                    println!("{msg}");
+                }
+                if snap.phase == UpdatePhase::ReadyToRestart {
+                    println!("新版本已安装完成，重新启动 Preen 即可生效。");
+                } else if snap.phase == UpdatePhase::Available && !snap.supported {
+                    println!("发行页：{RELEASES_PAGE}");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -434,7 +582,10 @@ fn emit_status(
             }))?
         );
     } else {
-        println!("已完成 {status}: `{id}`（当前启用 Agent：{}）", format_agents(agents));
+        println!(
+            "已完成 {status}: `{id}`（当前启用 Agent：{}）",
+            format_agents(agents)
+        );
     }
     Ok(())
 }
@@ -450,7 +601,7 @@ fn print_scan_report(paths: &PreenPaths, report: &crate::core::apply::HostScanRe
     for s in &report.agents {
         let state_str = if s.detected { "已就绪" } else { "未检出" };
         println!(
-            "• {:<12} ({}) — 托管: {} Skills / {} MCP · 外部未纳管: {} Skills / {} MCP · {}",
+            "• {:<16} ({}) — 托管: {} Skills / {} MCP · 外部未纳管: {} Skills / {} MCP · {}",
             s.display_name,
             state_str,
             s.managed_skills.len(),

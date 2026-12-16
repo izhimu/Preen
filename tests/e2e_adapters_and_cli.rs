@@ -107,6 +107,54 @@ trust_level = "trusted"
     )
     .expect("seed cursor mcp.json");
 
+    let windsurf_cfg = adapter_for(AgentId::Windsurf).config_path(&paths);
+    fs::create_dir_all(windsurf_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &windsurf_cfg,
+        r#"{
+  "mcpServers": {
+    "windsurf-remote": {
+      "serverUrl": "https://mcp.windsurf.example/mcp"
+    }
+  }
+}"#,
+    )
+    .expect("seed windsurf mcp_config.json");
+
+    let opencode_cfg = adapter_for(AgentId::OpenCode).config_path(&paths);
+    fs::create_dir_all(opencode_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &opencode_cfg,
+        r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "opencode-local": {
+      "type": "local",
+      "command": ["uvx", "mcp-server-git"],
+      "environment": { "GIT_TRACE": "0" },
+      "enabled": true
+    }
+  }
+}"#,
+    )
+    .expect("seed opencode.json");
+
+    let cline_cfg = adapter_for(AgentId::Cline).config_path(&paths);
+    fs::create_dir_all(cline_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &cline_cfg,
+        r#"{
+  "mcpServers": {
+    "cline-http": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:8900/mcp",
+      "disabled": false
+    }
+  }
+}"#,
+    )
+    .expect("seed cline_mcp_settings.json");
+
     // Seed an existing unmanaged skill in Claude Code & Codex with identical content
     for agent in [AgentId::ClaudeCode, AgentId::Codex] {
         let skill_dir = adapter_for(agent).skills_dir(&paths).join("code-review");
@@ -131,6 +179,9 @@ trust_level = "trusted"
     assert!(config.mcp_servers.contains_key("handwritten-claude"));
     assert!(config.mcp_servers.contains_key("gemini-docs"));
     assert!(config.mcp_servers.contains_key("cursor-sse"));
+    assert!(config.mcp_servers.contains_key("windsurf-remote"));
+    assert!(config.mcp_servers.contains_key("opencode-local"));
+    assert!(config.mcp_servers.contains_key("cline-http"));
 
     // `code-review` skill imported once with both ClaudeCode and Codex linked
     let review_skill = config.skills.get("code-review").expect("code-review imported");
@@ -181,10 +232,19 @@ trust_level = "trusted"
     assert!(codex_after.contains("# Keep this comment intact!"));
     assert!(codex_after.contains("[mcp_servers.waldo-remote]"));
 
-    // Verify Gemini non-MCP `selectedAuthType` survived untouched
+    // Verify Gemini non-MCP `selectedAuthType` & OpenCode `$schema` survived untouched
     let gemini_after = fs::read_to_string(&gemini_cfg).unwrap();
     assert!(gemini_after.contains("\"selectedAuthType\": \"oauth-personal\""));
     assert!(gemini_after.contains("\"waldo-remote\""));
+    let opencode_after = fs::read_to_string(&opencode_cfg).unwrap();
+    assert!(opencode_after.contains("\"$schema\": \"https://opencode.ai/config.json\""));
+    assert!(opencode_after.contains("\"waldo-remote\""));
+
+    // Verify bundled skills/preen/SKILL.md passes frontmatter validation
+    let bundled_skill_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/preen");
+    let parsed_bundled =
+        preen::core::skill_store::validate_skill_dir(&bundled_skill_dir).expect("bundled SKILL.md");
+    assert_eq!(parsed_bundled.name.as_deref(), Some("preen"));
 
     // 4. Disable & remove `waldo-remote` and `rust-audit`, ensuring handwritten entries remain
     set_mcp_agents_enabled(
@@ -229,4 +289,15 @@ trust_level = "trusted"
     assert!(stdout.contains("skill"));
     assert!(stdout.contains("mcp"));
     assert!(stdout.contains("doctor"));
+    assert!(stdout.contains("update"));
+
+    let ver_out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("run preen --version");
+    assert!(ver_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_out.stdout).trim(),
+        format!("Preen {}", env!("CARGO_PKG_VERSION"))
+    );
 }

@@ -22,14 +22,23 @@ pub enum AgentId {
     GeminiCli,
     #[serde(rename = "cursor")]
     Cursor,
+    #[serde(rename = "windsurf")]
+    Windsurf,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    #[serde(rename = "cline")]
+    Cline,
 }
 
 impl AgentId {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::GeminiCli,
         Self::Cursor,
+        Self::Windsurf,
+        Self::OpenCode,
+        Self::Cline,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -38,6 +47,9 @@ impl AgentId {
             Self::Codex => "codex",
             Self::GeminiCli => "gemini-cli",
             Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::OpenCode => "opencode",
+            Self::Cline => "cline",
         }
     }
 
@@ -47,6 +59,9 @@ impl AgentId {
             Self::Codex => "codex",
             Self::GeminiCli => "gemini",
             Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::OpenCode => "opencode",
+            Self::Cline => "cline",
         }
     }
 
@@ -56,6 +71,9 @@ impl AgentId {
             Self::Codex => "Codex CLI",
             Self::GeminiCli => "Gemini CLI",
             Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::OpenCode => "OpenCode",
+            Self::Cline => "Cline (VS Code)",
         }
     }
 
@@ -65,6 +83,9 @@ impl AgentId {
             Self::Codex => "~/.codex/config.toml · ~/.codex/skills/",
             Self::GeminiCli => "~/.gemini/settings.json · ~/.gemini/skills/",
             Self::Cursor => "~/.cursor/mcp.json · ~/.cursor/skills/",
+            Self::Windsurf => "~/.codeium/windsurf/mcp_config.json · ~/.codeium/windsurf/skills/",
+            Self::OpenCode => "~/.config/opencode/opencode.json · ~/.config/opencode/skills/",
+            Self::Cline => "VS Code cline_mcp_settings.json · ~/.cline/skills/",
         }
     }
 
@@ -78,7 +99,9 @@ impl AgentId {
             }
         }
         if set.is_empty() {
-            bail!("请至少指定一个目标 Agent（claude, codex, gemini, cursor 或 all）");
+            bail!(
+                "请至少指定一个目标 Agent（claude, codex, gemini, cursor, windsurf, opencode, cline 或 all）"
+            );
         }
         Ok(set)
     }
@@ -99,8 +122,11 @@ impl FromStr for AgentId {
             "codex" | "codex-cli" => Ok(Self::Codex),
             "gemini" | "gemini-cli" | "geminicli" => Ok(Self::GeminiCli),
             "cursor" => Ok(Self::Cursor),
+            "windsurf" | "codeium" => Ok(Self::Windsurf),
+            "opencode" | "open-code" => Ok(Self::OpenCode),
+            "cline" | "claude-dev" => Ok(Self::Cline),
             other => bail!(
-                "不支持的 Agent 标识 `{other}`（可选：claude-code, codex, gemini-cli, cursor）"
+                "不支持的 Agent 标识 `{other}`（可选：claude-code, codex, gemini-cli, cursor, windsurf, opencode, cline）"
             ),
         }
     }
@@ -137,6 +163,10 @@ pub enum SkillSource {
         repo: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subpath: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
 }
 
@@ -146,6 +176,10 @@ impl SkillSource {
             Self::Local { path } => Some(path.as_str()),
             Self::Git { .. } => None,
         }
+    }
+
+    pub const fn is_git(&self) -> bool {
+        matches!(self, Self::Git { .. })
     }
 }
 
@@ -173,6 +207,15 @@ pub struct SkillInspection {
     pub exists_on_disk: bool,
     pub markdown_body: String,
     pub ancillary_files: Vec<String>,
+    pub source_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_subpath: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
 }
 
 /// Transport protocol for a managed MCP server.

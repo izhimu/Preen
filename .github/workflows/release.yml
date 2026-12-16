@@ -1,0 +1,232 @@
+name: Release Preen packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          id=$(cargo pkgid --locked)
+          tag="v${id##*@}"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig1-dev \
+            libwayland-dev libxcb1-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            dpkg-dev rpm rpm2cpio cpio squashfs-tools patchelf
+          rustup update stable --no-self-update
+      - name: Build and verify the Linux packages
+        run: |
+          test "$(uname -m)" = "$RELEASE_ARCH"
+          chmod +x packaging/linux/*.sh
+          ./packaging/linux/package-linux.sh "$RELEASE_TAG"
+          for format in --headless --deb --rpm --appimage; do
+            ./packaging/linux/package-linux.sh "$format" "$RELEASE_TAG"
+          done
+          ./packaging/linux/verify-packages.sh "$RELEASE_TAG"
+      - name: Install DEB on Ubuntu and RPM on Fedora
+        run: |
+          sudo apt-get install -y "./target/dist/preen_${RELEASE_TAG#v}_$(dpkg --print-architecture).deb"
+          test "$(preen --version)" = "Preen ${RELEASE_TAG#v}"
+          preen scan --json >/dev/null
+          docker run --rm -v "$PWD/target/dist:/packages:ro" registry.fedoraproject.org/fedora:45 \
+            sh -ec 'dnf -y install /packages/*.rpm && test "$(preen --version)" = "Preen $1"' sh "${RELEASE_TAG#v}"
+      - name: Verify updater behavior
+        run: cargo test --release --locked --lib update::tests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: preen-linux-${{ matrix.arch }}
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.deb
+            target/dist/*.rpm
+            target/dist/*.AppImage
+          compression-level: 0
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: aarch64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build disk image and headless archive
+        run: |
+          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
+          chmod +x packaging/macos/*.sh
+          ./packaging/macos/bundle-macos.sh "$RELEASE_TAG"
+          ./packaging/macos/package-macos-headless.sh "$RELEASE_TAG"
+      - name: Test mounted application
+        run: |
+          set -E
+          trap 'echo "::error::DMG validation failed at line $LINENO ($BASH_COMMAND)"' ERR
+          dmg="target/dist/preen-${RELEASE_TAG#v}-macos-$RELEASE_ARCH.dmg"
+          volume="$RUNNER_TEMP/preen-volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
+          trap 'hdiutil detach "$volume"' EXIT
+          app="$volume/Preen.app"
+          codesign --verify --strict "$app"
+          test "$("$app/Contents/MacOS/preen" --version)" = "Preen ${RELEASE_TAG#v}"
+          "$app/Contents/MacOS/preen" scan --json >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: preen-macos-${{ matrix.arch }}
+          path: |
+            target/dist/preen-*.dmg
+            target/dist/preen-*-headless.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    env:
+      DOTNET_ROLL_FORWARD: Major
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Windows installers and portable ZIPs
+        run: |
+          dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:RUNNER_TEMP/wix;$env:PATH"
+          wix extension add --global WixToolset.Bal.wixext/4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $env:GPUI_FXC_PATH = $fxc.FullName
+          ./packaging/windows/package-windows.ps1 -Tag $env:RELEASE_TAG
+          ./packaging/windows/package-windows.ps1 -Tag $env:RELEASE_TAG -Headless
+      - name: Install and verify MSI & Portable ZIP
+        timeout-minutes: 10
+        run: |
+          . ./packaging/windows/invoke-cli.ps1
+          $msi = (Get-Item "target/dist/preen-*.msi").FullName
+          $result = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -PassThru
+          if (!$result.WaitForExit(180000) -or $result.ExitCode -ne 0) { throw "MSI install failed" }
+          try {
+            $binary = "$env:ProgramFiles/Preen/preen.exe"
+            if ((Invoke-PreenCli -FilePath $binary -Arguments @("--version")) -ne "Preen $($env:RELEASE_TAG.Substring(1))") { throw "Installed version mismatch" }
+            [void](Invoke-PreenCli -FilePath $binary -Arguments @("scan", "--json"))
+          } finally {
+            $u = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
+            if ($u.ExitCode -ne 0) { throw "MSI uninstall failed" }
+          }
+          $prefix = "target/dist/preen-$($env:RELEASE_TAG.Substring(1))-windows-x86_64"
+          $portable = "$env:RUNNER_TEMP/Preen Portable"
+          Expand-Archive -LiteralPath "$prefix-portable.zip" -DestinationPath $portable
+          if ((Invoke-PreenCli -FilePath "$portable/preen.exe" -Arguments @("--version")) -ne "Preen $($env:RELEASE_TAG.Substring(1))") { throw "ZIP version mismatch" }
+          if (!(Test-Path "$portable/skills/preen/SKILL.md") -or !(Test-Path "$portable/licenses/gpui-input-APACHE-2.0.txt")) { throw "ZIP resources missing" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: preen-windows-x86_64
+          path: |
+            target/dist/*.msi
+            target/dist/*-Setup.exe
+            target/dist/*-portable.zip
+            target/dist/*-headless.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, macos, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: preen-*
+          path: dist
+          merge-multiple: true
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=${RELEASE_TAG#v}
+          base="dist/preen-$version"
+          packages=(
+            "$base-windows-x86_64.msi"
+            "$base-windows-x86_64-Setup.exe"
+            "$base-windows-x86_64-portable.zip"
+            "$base-windows-x86_64-headless.zip"
+          )
+          for arch in x86_64 aarch64; do
+            packages+=(
+              "$base-macos-$arch.dmg"
+              "$base-macos-$arch-headless.tar.gz"
+              "$base-linux-$arch.tar.gz"
+              "$base-linux-$arch-headless.tar.gz"
+              "$base-linux-$arch.rpm"
+              "$base-linux-$arch.AppImage"
+            )
+          done
+          packages+=("dist/preen_${version}_amd64.deb" "dist/preen_${version}_arm64.deb")
+          for file in "${packages[@]}"; do test -s "$file"; done
+          notes_file="$RUNNER_TEMP/preen-release-notes.md"
+          awk -v version="$version" '/^## / { if (active) exit; active = ($2 == version); next } active' CHANGELOG.md > "$notes_file"
+          notes=(--generate-notes)
+          if grep -q '[^[:space:]]' "$notes_file"; then notes=(--notes-file "$notes_file"); fi
+          gh release create "$RELEASE_TAG" "${packages[@]}" \
+            --verify-tag "${notes[@]}" --title "Preen $version"

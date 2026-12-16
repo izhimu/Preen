@@ -1,15 +1,21 @@
-//! Host AI Agent adapters (`Claude Code`, `Codex CLI`, `Gemini CLI`, `Cursor`) implementing
-//! format-preserving in-place MCP configuration updates and existing asset discovery.
+//! Host AI Agent adapters (`Claude Code`, `Codex CLI`, `Gemini CLI`, `Cursor`, `Windsurf`,
+//! `OpenCode`, `Cline`) implementing format-preserving in-place MCP configuration updates and
+//! existing asset discovery.
 
 pub mod claude_code;
+pub mod cline;
 pub mod codex;
 pub mod cursor;
 pub mod gemini_cli;
+pub mod opencode;
+pub mod windsurf;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     fs,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result};
@@ -120,7 +126,50 @@ pub fn adapter_for(id: AgentId) -> &'static dyn AgentAdapter {
         AgentId::Codex => &codex::CodexAdapter,
         AgentId::GeminiCli => &gemini_cli::GeminiCliAdapter,
         AgentId::Cursor => &cursor::CursorAdapter,
+        AgentId::Windsurf => &windsurf::WindsurfAdapter,
+        AgentId::OpenCode => &opencode::OpenCodeAdapter,
+        AgentId::Cline => &cline::ClineAdapter,
     }
+}
+
+/// Computes a lightweight metadata fingerprint (`mtime` + size + child count) across Preen's own
+/// `preen.toml` / `state.json` and all 7 host Agent config files and `skills/` folders without
+/// parsing file contents, enabling zero-overhead live drift detection in the desktop GUI.
+pub fn compute_host_fingerprint(paths: &PreenPaths) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let hash_path = |p: &Path, h: &mut DefaultHasher| {
+        p.hash(h);
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                true.hash(h);
+                meta.len().hash(h);
+                if let Ok(mtime) = meta.modified()
+                    && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+                {
+                    dur.as_secs().hash(h);
+                    dur.subsec_nanos().hash(h);
+                }
+            }
+            Err(_) => false.hash(h),
+        }
+    };
+
+    hash_path(&paths.preen_toml_path(), &mut hasher);
+    hash_path(&paths.state_json_path(), &mut hasher);
+
+    for agent in AgentId::ALL {
+        let adapter = adapter_for(agent);
+        hash_path(&adapter.config_path(paths), &mut hasher);
+        let skills_dir = adapter.skills_dir(paths);
+        hash_path(&skills_dir, &mut hasher);
+        if let Ok(entries) = fs::read_dir(&skills_dir) {
+            let mut names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+            names.sort();
+            names.hash(&mut hasher);
+        }
+    }
+
+    hasher.finish()
 }
 
 /// Shared order-preserving JSON `mcpServers` reader used by JSON-based Agents.
@@ -158,24 +207,24 @@ pub(crate) fn parse_json_mcp_object(
     obj: &Map<String, Value>,
     prefer_gemini_http_url: bool,
 ) -> Option<McpServerEntry> {
+    if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let explicit_type = obj.get("type").and_then(Value::as_str);
     let http_url = obj.get("httpUrl").and_then(Value::as_str);
+    let server_url = obj.get("serverUrl").and_then(Value::as_str);
     let url = obj.get("url").and_then(Value::as_str);
+    let any_url = http_url.or(server_url).or(url);
     let command = obj.get("command").and_then(Value::as_str);
 
     let transport = match explicit_type {
         Some("sse") => McpTransport::Sse,
-        Some("http" | "streamable-http") => McpTransport::Http,
+        Some("http" | "streamable-http" | "streamableHttp") => McpTransport::Http,
         Some("stdio") => McpTransport::Stdio,
         _ if http_url.is_some() => McpTransport::Http,
-        _ if url.is_some() => {
-            if prefer_gemini_http_url {
-                if url.is_some_and(|u| u.ends_with("/sse")) {
-                    McpTransport::Sse
-                } else {
-                    McpTransport::Http
-                }
-            } else if url.is_some_and(|u| u.ends_with("/sse")) {
+        _ if any_url.is_some() => {
+            let _ = prefer_gemini_http_url;
+            if any_url.is_some_and(|u| u.ends_with("/sse")) {
                 McpTransport::Sse
             } else {
                 McpTransport::Http
@@ -204,7 +253,7 @@ pub(crate) fn parse_json_mcp_object(
         command: command.map(ToOwned::to_owned),
         args,
         env,
-        url: http_url.or(url).map(ToOwned::to_owned),
+        url: any_url.map(ToOwned::to_owned),
         headers,
         agents: Default::default(),
         description: None,
