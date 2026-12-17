@@ -1,6 +1,6 @@
 //! View 1: Overview (`总览`) — Amethyst-glow Hero with flat inline KPI strip and 2-column Host Agent cards.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
 use perch_ui::{
     IconName, ThemePalette,
     components::{
@@ -177,7 +177,6 @@ impl PreenAppView {
                             )),
                     ),
             )
-            .child(div().w_full().h(px(1.0)).bg(p.border_subtle.alpha(0.75)))
             .child(inline_kpi_strip(p, &metrics));
 
         // 2-column Host Agent cards

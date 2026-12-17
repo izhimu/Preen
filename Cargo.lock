@@ -3889,7 +3889,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "perch-ui"
 version = "0.1.0"
-source = "git+https://github.com/izhimu/perch-ui.git?rev=b1b0a332c821b7c73522489e4ed083593654f1fc#b1b0a332c821b7c73522489e4ed083593654f1fc"
+source = "git+https://github.com/izhimu/perch-ui.git?rev=53f3fd6d070f9b544701b4da08dafa9f3be75150#53f3fd6d070f9b544701b4da08dafa9f3be75150"
 dependencies = [
  "gpui",
  "libc",
