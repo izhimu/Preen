@@ -15,8 +15,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, MouseButton, Subscription, Window, actions, div, prelude::*, px,
+    AnyElement, App, AppContext, Context, Corners, Entity, FocusHandle, Focusable, FontWeight,
+    KeyBinding, KeyDownEvent, MouseButton, Pixels, Subscription, Window, actions, div, prelude::*,
+    px,
 };
 use perch_ui::{
     IconName, TextInput, ThemeDescriptor, ThemePalette,
@@ -54,7 +55,8 @@ use crate::{
         shell::{
             MACOS_TRAFFIC_LIGHT_CLEARANCE_X, SIDEBAR_WIDTH, WINDOW_CORNER_RADIUS,
             compositor_supports_window_blur, handle_csd_titlebar_mouse_down,
-            macos_traffic_light_inset_active, uses_custom_window_controls,
+            macos_traffic_light_inset_active, platform_window_background,
+            uses_custom_window_controls,
         },
         state::{
             ActiveModal, McpListFilter, PrimaryView, RuntimeState, SettingsCategory,
@@ -133,6 +135,7 @@ pub struct PreenAppView {
 
     theme_fade: PaletteCrossfade,
     theme_was_animating: bool,
+    last_blur_active: Option<bool>,
     view_transition: PageTransition,
     pulse_origin: Instant,
     toast: Option<ActiveToast>,
@@ -342,6 +345,7 @@ impl PreenAppView {
             mcp_secret_kv_input,
             theme_fade: PaletteCrossfade::new(initial_palette),
             theme_was_animating: false,
+            last_blur_active: None,
             view_transition: PageTransition::new(0, DURATION_STANDARD, 8.0),
             pulse_origin: Instant::now(),
             toast: None,
@@ -1098,6 +1102,7 @@ impl PreenAppView {
     fn render_sidebar(
         &self,
         p: &ThemePalette,
+        inner_corners: Corners<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -1160,6 +1165,8 @@ impl PreenAppView {
             .w(ui_length(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
+            .rounded_tl(inner_corners.top_left)
+            .rounded_bl(inner_corners.bottom_left)
             .bg(p.panel)
             .border_r_1()
             .border_color(p.border_subtle.to_hsla())
@@ -1384,6 +1391,13 @@ impl Render for PreenAppView {
         }
 
         let blur_active = self.ui_prefs.window_blur && compositor_supports_window_blur();
+        if self.last_blur_active != Some(blur_active) {
+            self.last_blur_active = Some(blur_active);
+            window.set_background_appearance(platform_window_background(
+                cfg!(target_os = "linux"),
+                blur_active,
+            ));
+        }
         let (raw_palette, theme_animating) = self
             .theme_fade
             .step(target_theme.palette(), !is_reduced(cx));
@@ -1430,8 +1444,18 @@ impl Render for PreenAppView {
             .clone()
             .or_else(|| self.last_modal.clone());
 
+        let maximized = window.is_maximized() || window.is_fullscreen();
+        let client_decorated = matches!(
+            window.window_decorations(),
+            gpui::Decorations::Client { .. }
+        );
         let outer_corners = window_corner_radii(window, WINDOW_CORNER_RADIUS);
         let inner_corners = inner_window_corner_radii(window, WINDOW_CORNER_RADIUS);
+        let shell_bg = if blur_active {
+            perch_ui::Color::TRANSPARENT
+        } else {
+            p.background
+        };
 
         let main_canvas = match self.active_view {
             PrimaryView::Overview => self
@@ -1465,105 +1489,28 @@ impl Render for PreenAppView {
             .into_any_element()
         });
 
-        apply_corners(
-            track_focus_visibility(
-                div()
-                    .size_full()
-                    .bg(p.background)
-                    .border_1()
-                    .border_color(p.border.to_hsla())
-                    .overflow_hidden()
-                    .relative(),
-            ),
+        let framed = apply_corners(
+            div()
+                .size_full()
+                .bg(shell_bg)
+                .overflow_hidden()
+                .relative()
+                .flex(),
             outer_corners,
         )
-        .track_focus(&self.root_focus)
-        .on_action(cx.listener(|this, _: &SwitchOverview, _, cx| {
-            this.active_view = PrimaryView::Overview;
-            cx.notify();
-        }))
-        .on_action(cx.listener(|this, _: &SwitchSkills, _, cx| {
-            this.active_view = PrimaryView::Skills;
-            cx.notify();
-        }))
-        .on_action(cx.listener(|this, _: &SwitchMcp, _, cx| {
-            this.active_view = PrimaryView::Mcp;
-            cx.notify();
-        }))
-        .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
-            if this.active_modal == Some(ActiveModal::Settings) {
-                this.close_modal(window, cx);
-            } else {
-                this.active_modal = Some(ActiveModal::Settings);
-                cx.notify();
-            }
-        }))
-        .on_action(cx.listener(|this, _: &ToggleThemeMode, _, cx| {
-            let next = this.ui_prefs.theme.toggled_mode_pair();
-            this.apply_theme(next, cx);
-        }))
-        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-            let key = ev.keystroke.key.as_str();
-            let mods = ev.keystroke.modifiers;
-            if key == "escape" {
-                if this.active_modal.is_some() {
-                    if !this.runtime.submitting_git_import {
-                        this.close_modal(window, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.active_view == PrimaryView::Skills
-                    && !this.skill_search_input.read(cx).text().is_empty()
-                {
-                    this.skill_search_input.update(cx, |i, cx| i.clear(cx));
-                    window.focus(&this.root_focus);
-                    cx.notify();
-                    return;
-                }
-                if this.active_view == PrimaryView::Mcp
-                    && !this.mcp_search_input.read(cx).text().is_empty()
-                {
-                    this.mcp_search_input.update(cx, |i, cx| i.clear(cx));
-                    window.focus(&this.root_focus);
-                    cx.notify();
-                    return;
-                }
-            }
-            if key == "/" && !mods.control && !mods.platform && !mods.alt && this.active_modal.is_none()
-            {
-                let skill_focused = this
-                    .skill_search_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window);
-                let mcp_focused = this
-                    .mcp_search_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window);
-                if !skill_focused && !mcp_focused {
-                    match this.active_view {
-                        PrimaryView::Skills => {
-                            this.skill_search_input.read(cx).focus(window);
-                            cx.stop_propagation();
-                        }
-                        PrimaryView::Mcp => {
-                            this.mcp_search_input.read(cx).focus(window);
-                            cx.stop_propagation();
-                        }
-                        PrimaryView::Overview => {}
-                    }
-                }
-            }
-        }))
-        .flex()
-        .child(self.render_sidebar(&p, window, cx))
+        .when(client_decorated && !maximized, |d| {
+            d.border_1().border_color(p.border.to_hsla())
+        })
+        .child(self.render_sidebar(&p, inner_corners, window, cx))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
+                .min_h_0()
                 .h_full()
+                .rounded_tr(inner_corners.top_right)
+                .rounded_br(inner_corners.bottom_right)
+                .bg(p.background)
                 .flex()
                 .flex_col()
                 .child(self.render_topbar(&p, window, cx))
@@ -1582,7 +1529,98 @@ impl Render for PreenAppView {
         .when_some(modal_layer, |el, overlay| el.child(overlay))
         .when_some(toast_state, |el, (msg, alpha, _)| {
             el.child(toast_overlay(&p, &msg, alpha))
-        })
-        .children(window_resize_handles(window))
+        });
+
+        track_focus_visibility(
+            div()
+                .size_full()
+                .relative()
+                .track_focus(&self.root_focus)
+                .on_action(cx.listener(|this, _: &SwitchOverview, _, cx| {
+                    this.active_view = PrimaryView::Overview;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &SwitchSkills, _, cx| {
+                    this.active_view = PrimaryView::Skills;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &SwitchMcp, _, cx| {
+                    this.active_view = PrimaryView::Mcp;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                    if this.active_modal == Some(ActiveModal::Settings) {
+                        this.close_modal(window, cx);
+                    } else {
+                        this.active_modal = Some(ActiveModal::Settings);
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ToggleThemeMode, _, cx| {
+                    let next = this.ui_prefs.theme.toggled_mode_pair();
+                    this.apply_theme(next, cx);
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    let mods = ev.keystroke.modifiers;
+                    if key == "escape" {
+                        if this.active_modal.is_some() {
+                            if !this.runtime.submitting_git_import {
+                                this.close_modal(window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if this.active_view == PrimaryView::Skills
+                            && !this.skill_search_input.read(cx).text().is_empty()
+                        {
+                            this.skill_search_input.update(cx, |i, cx| i.clear(cx));
+                            window.focus(&this.root_focus);
+                            cx.notify();
+                            return;
+                        }
+                        if this.active_view == PrimaryView::Mcp
+                            && !this.mcp_search_input.read(cx).text().is_empty()
+                        {
+                            this.mcp_search_input.update(cx, |i, cx| i.clear(cx));
+                            window.focus(&this.root_focus);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if key == "/"
+                        && !mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && this.active_modal.is_none()
+                    {
+                        let skill_focused = this
+                            .skill_search_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        let mcp_focused = this
+                            .mcp_search_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                        if !skill_focused && !mcp_focused {
+                            match this.active_view {
+                                PrimaryView::Skills => {
+                                    this.skill_search_input.read(cx).focus(window);
+                                    cx.stop_propagation();
+                                }
+                                PrimaryView::Mcp => {
+                                    this.mcp_search_input.read(cx).focus(window);
+                                    cx.stop_propagation();
+                                }
+                                PrimaryView::Overview => {}
+                            }
+                        }
+                    }
+                }))
+                .child(framed)
+                .children(window_resize_handles(window)),
+        )
     }
 }

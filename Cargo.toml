@@ -19,7 +19,7 @@ flate2 = "1"
 gpui = { version = "=0.2.2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 open = { version = "5", optional = true }
-perch-ui = { git = "https://github.com/izhimu/perch-ui.git", rev = "53f3fd6d070f9b544701b4da08dafa9f3be75150", optional = true }
+perch-ui = { git = "https://github.com/izhimu/perch-ui.git", rev = "2287c3f387341510cac1a2f26f7af4a3440a6d66", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }

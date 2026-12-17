@@ -114,7 +114,6 @@ impl PreenAppView {
             .w(ui_length(282.0))
             .flex_none()
             .h_full()
-            .bg(p.background)
             .border_r_1()
             .border_color(p.border_subtle.to_hsla())
             .flex()
@@ -178,7 +177,6 @@ impl PreenAppView {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .bg(p.background)
             .p(ui_length(24.0))
             .child(match selected_info {
                 Some(info) => self.render_skill_detail_pane(p, info, cx).into_any_element(),
