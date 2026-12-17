@@ -17,7 +17,7 @@ tags: [skills, mcp, agent-tooling, preen]
 - `opencode`（`~/.config/opencode/opencode.json` · `~/.config/opencode/skills/`）
 - `cline`（VS Code `cline_mcp_settings.json` · `~/.cline/skills/`）
 
-## 1. 扫描本机客户端与去重收编现有配置
+## 1. 扫描本机客户端与一键导入现有配置
 
 ```sh
 preen scan --json
@@ -26,7 +26,7 @@ preen scan --import --agent claude --json
 ```
 
 - `scan --json` 只读检查 7 大客户端是否已安装、当前已托管的 Skills / MCP 列表以及外部手写未纳管条目。
-- `scan --import` 将已检出客户端中现有的未纳管 Skills 与 MCP 服务去重收编至 `preen.toml` 与统一技能库（执行收编前请先向用户确认）。
+- `scan --import` 将已检出客户端中现有的未纳管 Skills 与 MCP 服务去重导入至 `preen.toml` 与统一技能库（执行导入前请先向用户确认）。
 
 ## 2. 查询、导入、更新与按客户端启停 Skills
 

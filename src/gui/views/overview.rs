@@ -63,10 +63,10 @@ impl PreenAppView {
                 p.warning,
                 match loc {
                     UiLocale::ZhCn => {
-                        format!("检测到 {total_unmanaged} 项外部未纳管配置，可按需一键收编")
+                        format!("检测到 {total_unmanaged} 项外部未纳管配置，可按需一键导入")
                     }
                     UiLocale::EnUs => {
-                        format!("{total_unmanaged} external unmanaged items detected — adopt anytime")
+                        format!("{total_unmanaged} external unmanaged items detected — import anytime")
                     }
                 },
             )
@@ -145,7 +145,7 @@ impl PreenAppView {
                                 row.child(button(
                                     "hero-import-all-unmanaged",
                                     p,
-                                    loc.tr("一键收编未纳管", "Adopt Unmanaged"),
+                                    loc.tr("一键导入", "Import All"),
                                     ButtonVariant::Primary,
                                     ButtonSize::Small,
                                     Some(IconName::Download),
@@ -483,7 +483,7 @@ impl PreenAppView {
                         .child(button(
                             SharedString::from(format!("agent-import-unmanaged-{}", agent.as_str())),
                             p,
-                            loc.tr("收编", "Adopt"),
+                            loc.tr("一键导入", "Import"),
                             ButtonVariant::Ghost,
                             ButtonSize::Small,
                             Some(IconName::Download),

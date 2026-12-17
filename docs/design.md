@@ -95,7 +95,7 @@ agents = ["claude-code"]
 
 1. **托管账本隔离（Ownership Ledger）**：
    - `state.json` 记录每个 Agent 配置文件中由 Preen 写入的 MCP 键名与技能目录名。
-   - 关闭某个 MCP 开关时，仅移除宿主配置中的该键；宿主配置中用户自己手写的其他 MCP 服务在扫描时标记为“外部未纳管”，用户可选择一键导入收编，未收编前 Preen 绝不触碰。
+   - 关闭某个 MCP 开关时，仅移除宿主配置中的该键；宿主配置中用户自己手写的其他 MCP 服务在扫描时标记为“外部未纳管”，用户可选择一键导入，未导入前 Preen 绝不触碰。
 2. **格式保真编辑（Format-Preserving AST）**：
    - TOML 配置（如 Codex `~/.codex/config.toml`）通过 `toml_edit` 原位更新 `[mcp_servers.<name>]`，完整保留注释、空行与字段顺序。
    - JSON 配置（如 Claude Code、Gemini CLI、Cursor）解析为保序 `serde_json::Map`，仅就地修改 `mcpServers` 子对象中的目标键。

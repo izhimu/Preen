@@ -54,7 +54,7 @@ preen
 桌面端的全部管理操作均可通过 CLI 执行，所有子命令均支持 `--json` 结构化输出（随仓附带 [`skills/preen/SKILL.md`](skills/preen/SKILL.md) 供本地 AI 助手直接调用）：
 
 ```bash
-# 扫描本机已安装的 7 大客户端并去重收编现有 Skills 与 MCP 服务
+# 扫描本机已安装的 7 大客户端并一键导入现有 Skills 与 MCP 服务
 preen scan --import
 
 # 从本地目录或 GitHub 子目录拉取 Skill，并在指定客户端立即挂载

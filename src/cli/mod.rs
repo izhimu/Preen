@@ -54,10 +54,10 @@ pub struct Cli {
 pub enum Commands {
     /// 扫描本机已安装的 Agent 客户端（Claude Code / Codex / Gemini CLI / Cursor / Windsurf / OpenCode / Cline）
     Scan {
-        /// 自动将外部未纳管的现有 Skills 与 MCP 服务去重收编至 Preen
+        /// 自动将外部未纳管的现有 Skills 与 MCP 服务去重导入至 Preen
         #[arg(long)]
         import: bool,
-        /// 仅针对指定 Agent 扫描或收编（如 claude, codex, gemini, cursor, windsurf, opencode, cline）
+        /// 仅针对指定 Agent 扫描或导入（如 claude, codex, gemini, cursor, windsurf, opencode, cline）
         #[arg(long)]
         agent: Option<String>,
     },
@@ -593,7 +593,7 @@ fn emit_status(
 fn print_scan_report(paths: &PreenPaths, report: &crate::core::apply::HostScanReport) {
     if !report.imported_skills.is_empty() || !report.imported_mcps.is_empty() {
         println!(
-            "已收编 Skills {} 项、MCP 服务 {} 项。",
+            "已导入 Skills {} 项、MCP 服务 {} 项。",
             report.imported_skills.len(),
             report.imported_mcps.len()
         );

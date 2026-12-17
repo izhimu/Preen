@@ -25,12 +25,12 @@
 - [x] 实现 `preen.toml` 注册表与 `state.json` 托管账本读写。
 - [x] 实现 `skill_store`：`SKILL.md` Frontmatter 校验、本地目录导入、跨平台软链挂载与原子复制回退。
 - [x] 落地 **Claude Code**、**Codex CLI**（`toml_edit` 保注释）、**Gemini CLI**、**Cursor** 适配器并打通即时开关应用（`core::apply`）。
-- [x] 实现 `preen scan --import` 存量扫描与多客户端去重收编。
+- [x] 实现 `preen scan --import` 存量扫描与多客户端去重导入。
 - [x] 完成 `preen skill`、`preen mcp`、`preen scan` CLI 子命令与 `--json` 输出。
 
 ## M2：GPUI 桌面工作台（Desktop Workbench）
 
-- [x] **总览页（Overview）**：紫晶辉光 Hero 汇总卡、扁平细线 KPI 指标条、未纳管一键收编入口、2 列客户端状态卡片与单客户端批量启停弹窗。
+- [x] **总览页（Overview）**：紫晶辉光 Hero 汇总卡、扁平细线 KPI 指标条、未纳管一键导入入口、2 列客户端状态卡片与单客户端批量启停弹窗。
 - [x] **Skills 页面**：左侧搜索与状态筛选两行列表，右侧 2 列整卡可点客户端即时启用开关矩阵、`SKILL.md` 凹槽只读预览与附属文件清单。
 - [x] **MCP 服务页面**：支持 `stdio` / `Streamable HTTP` / `SSE` 服务新增、编辑与删除，环境变量掩码显隐切换及客户端即时启用开关矩阵。
 - [x] **设置工作台（Settings）**：统一 `920×640px` 双栏分类设置弹窗（主题矩阵、全局缩放、高斯模糊、减弱动画、软链/复制策略、客户端路径与一键恢复最近备份）。

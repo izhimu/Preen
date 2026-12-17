@@ -482,12 +482,12 @@ impl PreenAppView {
                 self.runtime.scan_report = report;
                 self.runtime.host_fingerprint = compute_host_fingerprint(&self.paths);
                 let msg = match loc {
-                    UiLocale::ZhCn => format!("已收编 {s_cnt} 项 Skills 与 {m_cnt} 项 MCP 服务"),
-                    UiLocale::EnUs => format!("Adopted {s_cnt} Skills and {m_cnt} MCP servers"),
+                    UiLocale::ZhCn => format!("已导入 {s_cnt} 项 Skills 与 {m_cnt} 项 MCP 服务"),
+                    UiLocale::EnUs => format!("Imported {s_cnt} Skills and {m_cnt} MCP servers"),
                 };
                 self.show_toast(msg, cx);
             }
-            Err(err) => self.show_toast(format!("{}: {err}", loc.tr("收编失败", "Adopt failed")), cx),
+            Err(err) => self.show_toast(format!("{}: {err}", loc.tr("导入失败", "Import failed")), cx),
         }
     }
 
