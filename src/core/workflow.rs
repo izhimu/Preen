@@ -1281,6 +1281,22 @@ pub fn execute_current_stage_headless(
             .binary_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(route.agent.cli_binary_names()[0]));
+        let is_win_batch = cfg!(target_os = "windows")
+            && bin
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        let cli_prompt = if is_win_batch {
+            // Windows `cmd.exe` rejects multiline batch arguments with `batch file arguments are invalid`;
+            // flatten newlines to single-line spaces when targeting `.cmd`/`.bat` shims.
+            full_prompt
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            full_prompt.clone()
+        };
         let mut c = Command::new(&bin);
         c.current_dir(workspace_dir);
         match route.agent {
@@ -1289,14 +1305,14 @@ pub fn execute_current_stage_headless(
                 if let Some(ref m) = route.model {
                     c.arg(format!("--model={m}"));
                 }
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
             ManagedAgentId::Pi => {
                 c.arg("-p");
                 if let Some(ref m) = route.model {
                     c.arg("--model").arg(m);
                 }
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
             ManagedAgentId::Codex => {
                 // Non-destructively ensure `[projects."<workspace_dir>"].trust_level = "trusted"`
@@ -1314,7 +1330,7 @@ pub fn execute_current_stage_headless(
                     route.model.as_deref(),
                     dispatch.worktree_isolation,
                     in_git,
-                    &full_prompt,
+                    &cli_prompt,
                 );
                 c.args(exec_args);
             }
@@ -1323,31 +1339,31 @@ pub fn execute_current_stage_headless(
                 if let Some(ref m) = route.model {
                     c.arg("--model").arg(m);
                 }
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
             ManagedAgentId::ClaudeCode => {
                 c.arg("-p");
                 if let Some(ref m) = route.model {
                     c.arg("--model").arg(m);
                 }
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
             ManagedAgentId::GeminiCli => {
                 c.arg("-p");
                 if let Some(ref m) = route.model {
                     c.arg("-m").arg(m);
                 }
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
             ManagedAgentId::OpenCode => {
                 c.arg("run");
                 if let Some(ref m) = route.model {
                     c.arg("-m").arg(m);
                 }
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
             _ => {
-                c.arg(&full_prompt);
+                c.arg(&cli_prompt);
             }
         }
         c
