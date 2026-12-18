@@ -31,6 +31,7 @@ struct State {
     snapshot: UpdateSnapshot,
     release: Option<Release>,
     cancel: bool,
+    #[cfg(target_os = "linux")]
     restarting: bool,
 }
 
@@ -65,6 +66,7 @@ impl Default for Updater {
                 },
                 release: None,
                 cancel: false,
+                #[cfg(target_os = "linux")]
                 restarting: false,
             })),
             #[cfg(target_os = "linux")]

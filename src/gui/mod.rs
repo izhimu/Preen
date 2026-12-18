@@ -410,8 +410,7 @@ fn run_desktop_session(
                     }
                     cx.quit();
                 });
-            let hidden = *started_hidden.borrow();
-            hidden
+            *started_hidden.borrow()
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
