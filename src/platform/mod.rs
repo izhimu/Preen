@@ -333,15 +333,24 @@ impl PreenPaths {
 
     pub fn shorten_home(&self, path: &Path) -> String {
         if let Ok(rel) = path.strip_prefix(&self.home_dir) {
-            if rel.as_os_str().is_empty() {
+            return if rel.as_os_str().is_empty() {
                 "~".to_string()
             } else {
                 let normalized = rel.to_string_lossy().replace('\\', "/");
                 format!("~/{normalized}")
-            }
-        } else {
-            path.display().to_string()
+            };
         }
+        if let Ok(canon_home) = fs::canonicalize(&self.home_dir)
+            && let Ok(rel) = path.strip_prefix(&canon_home)
+        {
+            return if rel.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                let normalized = rel.to_string_lossy().replace('\\', "/");
+                format!("~/{normalized}")
+            };
+        }
+        path.display().to_string()
     }
 }
 

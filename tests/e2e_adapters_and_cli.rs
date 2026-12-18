@@ -1055,9 +1055,14 @@ fn headless_cli_subcommands_work_in_isolated_sandbox() {
     // Seed fake executable shims for `omp`, `agy`, and `codex` inside `~/.local/bin`
     let local_bin = home.join(".local/bin");
     fs::create_dir_all(&local_bin).unwrap();
+    let shim_ext = if cfg!(windows) { ".cmd" } else { "" };
     for cmd_name in ["omp", "agy", "codex", "claude"] {
-        let shim = local_bin.join(cmd_name);
-        fs::write(&shim, "#!/bin/sh\necho \"1.0.0\"\n").unwrap();
+        let shim = local_bin.join(format!("{cmd_name}{shim_ext}"));
+        if cfg!(windows) {
+            fs::write(&shim, "@echo off\r\necho 1.0.0\r\n").unwrap();
+        } else {
+            fs::write(&shim, "#!/bin/sh\necho \"1.0.0\"\n").unwrap();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1303,10 +1308,33 @@ worktree_isolation = true
     assert_eq!(sb["status"].as_str(), Some("blocked_gate"));
 
     // Verify `flow step-run` against a modern `codex-cli 0.178.0` shim and a legacy `codex-cli` shim!
-    let codex_shim = local_bin.join("codex");
-    fs::write(
-        &codex_shim,
-        r##"#!/bin/sh
+    let codex_shim = local_bin.join(format!("codex{shim_ext}"));
+    if cfg!(windows) {
+        fs::write(
+            &codex_shim,
+            concat!(
+                "@echo off\r\n",
+                "if \"%~1\"==\"exec\" if \"%~2\"==\"--help\" (\r\n",
+                "  echo Usage: codex exec [OPTIONS] [PROMPT]\r\n",
+                "  echo   -c, --config ^<key=value^>\r\n",
+                "  echo   -m, --model ^<MODEL^>\r\n",
+                "  echo   -s, --sandbox ^<SANDBOX_MODE^>\r\n",
+                "  echo       --approve-for-me\r\n",
+                "  echo       --worktree\r\n",
+                "  echo       --trust\r\n",
+                "  echo       --skip-git-repo-check\r\n",
+                "  exit /b 0\r\n",
+                ")\r\n",
+                "echo MODERN_ARGS:%*\r\n",
+                "if not exist .preen\\flow\\codex-run mkdir .preen\\flow\\codex-run\r\n",
+                "echo Patch Notes> .preen\\flow\\codex-run\\patch-notes.md\r\n"
+            ),
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            &codex_shim,
+            r##"#!/bin/sh
 if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
   cat <<'EOF'
 Usage: codex exec [OPTIONS] [PROMPT]
@@ -1325,8 +1353,9 @@ printf "MODERN_ARGS:%s\n" "$*"
 mkdir -p .preen/flow/codex-run
 echo "Patch Notes" > .preen/flow/codex-run/patch-notes.md
 "##,
-    )
-    .unwrap();
+        )
+        .unwrap();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1385,9 +1414,26 @@ echo "Patch Notes" > .preen/flow/codex-run/patch-notes.md
     assert!(codex_toml_after.contains("trust_level = \"trusted\""));
 
     // Now swap `codex` shim to a legacy `codex-cli` lacking `-m` / `--approve-for-me` / `--worktree`
-    fs::write(
-        &codex_shim,
-        r#"#!/bin/sh
+    if cfg!(windows) {
+        fs::write(
+            &codex_shim,
+            concat!(
+                "@echo off\r\n",
+                "if \"%~1\"==\"exec\" if \"%~2\"==\"--help\" (\r\n",
+                "  echo Usage: codex exec [OPTIONS] [PROMPT]\r\n",
+                "  echo   -c, --config ^<key=value^>\r\n",
+                "  echo       --full-auto\r\n",
+                "  echo   -s, --sandbox ^<SANDBOX_MODE^>\r\n",
+                "  exit /b 0\r\n",
+                ")\r\n",
+                "echo LEGACY_ARGS:%*\r\n"
+            ),
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            &codex_shim,
+            r#"#!/bin/sh
 if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
   cat <<'EOF'
 Usage: codex exec [OPTIONS] [PROMPT]
@@ -1400,8 +1446,9 @@ EOF
 fi
 printf "LEGACY_ARGS:%s\n" "$*"
 "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1423,8 +1470,10 @@ printf "LEGACY_ARGS:%s\n" "$*"
     );
     let legacy_res: serde_json::Value = serde_json::from_slice(&step_legacy.stdout).unwrap();
     let legacy_out = legacy_res["output"].as_str().unwrap_or("");
+    let legacy_out_norm = legacy_out.replace("\\\"", "\"");
     assert!(
-        legacy_out.contains("-c model=\"gpt-6.3-astra\"") && legacy_out.contains("--full-auto"),
+        legacy_out_norm.contains("-c model=\"gpt-6.3-astra\"")
+            && legacy_out_norm.contains("--full-auto"),
         "expected legacy fallback flags, got: {legacy_out}"
     );
     assert!(
