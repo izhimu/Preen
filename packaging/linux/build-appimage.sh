@@ -16,22 +16,28 @@ ln -s "usr/share/icons/hicolor/512x512/apps/$app_id.png" "$root/$app_id.png"
 ln -s "$app_id.png" "$root/.DirIcon"
 
 binary="$root/usr/bin/preen"
-mkdir -p "$root/usr/lib"
 libraries=$(ldd "$binary")
+bundled_any=0
 while read -r soname arrow path _; do
     case "$soname" in
         libxcb*.so.*|libxkbcommon*.so.*|libXau.so.*|libXdmcp.so.*|libbsd.so.*|libmd.so.*)
             [[ $arrow == '=>' && -f $path ]]
+            mkdir -p "$root/usr/lib"
             install -m644 "$path" "$root/usr/lib/$soname"
             patchelf --set-rpath '$ORIGIN' "$root/usr/lib/$soname"
             real=$(realpath "$path")
             owner=$(dpkg-query -S "$real" 2>/dev/null || dpkg-query -S "/${real#/usr/}")
             package=${owner%%:*}
-            install -Dm644 "/usr/share/doc/$package/copyright" "$root/usr/share/doc/$package/copyright"
+            if [[ -f "/usr/share/doc/$package/copyright" ]]; then
+                install -Dm644 "/usr/share/doc/$package/copyright" "$root/usr/share/doc/$package/copyright"
+            fi
+            bundled_any=1
             ;;
     esac
 done <<< "$libraries"
-patchelf --set-rpath '$ORIGIN/../lib' "$binary"
+if [[ $bundled_any -eq 1 ]]; then
+    patchelf --set-rpath '$ORIGIN/../lib' "$binary"
+fi
 mksquashfs "$root" "$output.squashfs" -noappend -all-root -comp gzip -no-progress
 cat "$runtime" "$output.squashfs" > "$output"
 chmod 755 "$output"

@@ -8,8 +8,8 @@ Source0: preen.tar.gz
 Requires: /usr/bin/pkexec, /usr/bin/dnf, fontconfig, ca-certificates, hicolor-icon-theme, libvulkan.so.1()(64bit), libwayland-client.so.0()(64bit)
 
 %description
-Preen manages local SKILL.md skill packages and MCP server configurations
-across Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, OpenCode, and Cline.
+Preen manages local SKILL.md skill packages, MCP server configurations, 21 AI agents,
+live provider quota pools, and deterministic Stage DAG workflows across 16 coding clients.
 
 %install
 mkdir -p "%{buildroot}"

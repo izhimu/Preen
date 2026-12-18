@@ -25,7 +25,7 @@ Preen 桌面端遵循 [`perch-ui/docs/ui-ux-specification.md`](../../perch-ui/do
 ### 2.2 费茨定律与操作热区（Fitts's Law & Motor Ergonomics）
 
 - **整卡可点热区**：针对各 Agent（Claude Code、Codex CLI、Gemini CLI、Cursor）的启停控件采用整块 `toggle_option_card` 作为点击热区（高度 `>= 52px`），点击卡片任意位置即可平滑切换开关，无需鼠标精确瞄准右侧 `36×20px` 小滑块。
-- **高频动作定锚**：新建/导入与连通体检固定于右上角工具区；搜索框固定于列表顶部并支持快捷键 `/` 一键聚焦；所有模态弹窗统一支持 `Esc` 与遮罩点击关闭。
+- **高频动作定锚与统一 `28px` 微表面顶栏工具簇**：`44px` 顶栏右侧严格遵循 `perch-ui` 规范 **§4.2**，统一采用 `28px` 高度、`8px` 圆角、`surface` 底色 + `1px border_subtle` 描边、`gap: 6px` 的微表面工具簇（`[搜索… ⌘K / Ctrl+K]` → `[中/EN]` → `[☀/🌙]` → `1×16px` 竖向分割线 → `34×28px` `window_controls` 三键，顶栏右内边距 `pr: 10px`），彻底消除透明裸图标与带框按钮混搭；列表搜索框支持快捷键 `/` 一键聚焦；所有模态弹窗统一支持 `Esc` 与遮罩点击关闭。
 - **独立双栏设置工作台弹窗（Settings Workbench Modal）**：低频的“设置”不占用左侧主导航栏位，改为左侧栏左下角独立的**齿轮图标按钮**（快捷键 `Ctrl+,` / `⌘,`），点击后以全系列统一的 **`920×640px` 双栏分类设置工作台浮层**（`perch_ui::components::settings_workbench_modal`）居中弹出，不打断用户当前正在浏览的 Skill 或 MCP 上下文。
 
 ## 3. Preen 专属品牌色板（Amethyst 紫晶）
@@ -71,12 +71,12 @@ Preen 默认提供 **Preen Amethyst Dark（`preen-dark` · 紫晶深色）** 与
 
 ## 4. 界面信息架构与 `perch-ui` 组件映射
 
-### 4.1 三主视图 + 独立设置浮层
+### 4.1 六主视图 + 独立设置浮层
 
 - **左侧通高导航栏（`204px`–`216px`）**：
-  - 顶部：Preen 品牌徽标。
-  - 中部（`sidebar_nav_track`）：仅保留 **总览（`Overview`）**、**Skills（`Skills`）**、**MCP 服务（`MCP`）** 三个高频工作区入口，留出充足视觉呼吸空间。
-  - 底部工具条：安静展示本机已连接 Agent 指示点 + 右侧独立的**设置齿轮图标按钮**（点击弹出设置模态框）。
+  - 顶部：Preen 品牌徽标与双语副标题（`本地 AI 资产与编排` / `AI Assets & Routing`）。
+  - 中部（`sidebar_nav_track`）：收敛 **总览（`Overview`）**、**Skills（`Skills`）**、**MCP 服务（`MCP`）**、**Agents（`Agents`）**、**供应商与模型（`Providers`）**、**工作流（`Workflows`）** 六大核心工作区入口（支持快捷键 `1..6` 快速切换）。
+  - 底部工具条：安静展示已纳管 Skills 数量指示点（点击重新扫描） + 右侧独立的**设置齿轮图标按钮**（点击弹出设置模态框）。
 - **总览（`Overview`）**：精炼的紫晶辉光 Hero 横幅（底部采用 `perch_ui::components::inline_kpi_strip` 内联四组大字号核心指标，遵循 `perch-ui` §3.3 大小字光学字面底对齐规则：`22px` 数字锁死 `line_height(22px)`、`12.2px` 标签锁死 `line_height(14px) + pb(2.5px)`，去除嵌套盒中盒与大小字基线错位）+ 2 列本机客户端概览卡（突出各客户端名称、当前启用数与快捷管理入口，点击任意已启用胶囊直达对应开关面板）。
 - **Skills / MCP 服务（高内聚左列表右工作台）**：
   - 左栏（`272px`）：极简搜索框 + 分类胶囊 + 两行式高信噪比列表。
@@ -87,6 +87,6 @@ Preen 默认提供 **Preen Amethyst Dark（`preen-dark` · 紫晶深色）** 与
 
 全面继承 `perch-ui` 的 `14px` 无边框窗口圆角（最大化/平铺自动直角）、macOS 红绿灯 / Linux+Windows CSD 原生控制栏、合成器高斯模糊自动探测回退、`240ms` `PaletteCrossfade` 主题交叉过渡、`180ms` 视图切换以及失焦/静止时的 0 FPS 按需渲染。
 
-针对 GPUI `0.2.2` 中 `.overflow_hidden()` 仅裁剪轴对齐矩形框、不裁剪子层圆角背景（`perch-ui` 规范 **§5.3**）的底层约束，Preen 根视图严格执行双栏内圆角对齐：
+针对 GPUI `0.3.0` 中 `.overflow_hidden()` 仅裁剪轴对齐矩形框、不裁剪子层圆角背景（`perch-ui` 规范 **§5.3**）的底层约束，Preen 根视图严格执行双栏内圆角对齐：
 - 外层 `framed` 绑定 `window_corner_radii(window, 14.0)`，仅在悬浮 CSD 模式下绘制 `1px` 窗口外描边，并将 `window_resize_handles(window)` 解耦挂载于最外层透明定位根容器。
 - 左侧通高导航栏（`panel` 底色）显式绑定 `.rounded_tl(inner.top_left).rounded_bl(inner.bottom_left)`（`13px`）；右侧主工作区列显式绑定 `.rounded_tr(inner.top_right).rounded_br(inner.bottom_right)`（`13px`）并统一承载 `p.background`，内部 `unified_topbar` 与 `Skills` / `MCP` 子滚动面板保持透明底色，杜绝任何直角子背景刺出窗口四角弧线。

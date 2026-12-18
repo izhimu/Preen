@@ -43,6 +43,18 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 ln -s /Applications "$stage/image/Applications"
 name="preen-$version-macos-$arch.dmg"
-hdiutil create -quiet -format UDZO -volname Preen -srcfolder "$stage/image" "$stage/$name"
+sudo mdutil -i off "$stage/image" >/dev/null 2>&1 || true
+sync
+dmg_ok=0
+for attempt in 1 2 3 4 5; do
+    rm -f "$stage/$name"
+    if hdiutil create -quiet -format UDZO -volname Preen -srcfolder "$stage/image" "$stage/$name"; then
+        dmg_ok=1
+        break
+    fi
+    echo "hdiutil create failed on attempt ${attempt}/5 (macOS diskimages-helper / Spotlight race); retrying in $((attempt * 3))s..." >&2
+    sleep $((attempt * 3))
+done
+[[ $dmg_ok -eq 1 ]]
 hdiutil verify "$stage/$name"
 mv "$stage/$name" "$dest/$name"

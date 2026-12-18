@@ -7,6 +7,8 @@
 use perch_ui::{Color, HexPaletteSpec, ThemeDescriptor, ThemeMode, ThemePalette};
 use serde::{Deserialize, Serialize};
 
+use crate::gui::state::UiLocale;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PreenTheme {
     #[default]
@@ -52,10 +54,14 @@ impl ThemeFilter {
     }
 
     pub const fn label(self) -> &'static str {
+        self.label_localized(UiLocale::ZhCn)
+    }
+
+    pub const fn label_localized(self, locale: UiLocale) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Dark => "深色",
-            Self::Light => "浅色",
+            Self::All => locale.tr("全部", "All"),
+            Self::Dark => locale.tr("深色", "Dark"),
+            Self::Light => locale.tr("浅色", "Light"),
         }
     }
 
@@ -116,6 +122,36 @@ impl PreenTheme {
                 | Self::OneDark
                 | Self::Nord
         )
+    }
+
+    pub const fn name_localized(self, locale: UiLocale) -> &'static str {
+        match self {
+            Self::PreenDark => locale.tr("默认深色", "Amethyst Dark"),
+            Self::PreenLight => locale.tr("默认浅色", "Amethyst Light"),
+            Self::IdeaDarcula => "IDEA Darcula",
+            Self::IdeaLight => "IDEA Light",
+            Self::VscodeDark => "VS Code Dark+",
+            Self::VscodeLight => "VS Code Light+",
+            Self::GithubDark => "GitHub Dark",
+            Self::GithubLight => "GitHub Light",
+            Self::OneDark => "One Dark Pro",
+            Self::Nord => "Nord",
+        }
+    }
+
+    pub const fn subtitle_localized(self, locale: UiLocale) -> &'static str {
+        match self {
+            Self::PreenDark => locale.tr("Amethyst · 紫晶深色", "Amethyst · Deep Violet Dark"),
+            Self::PreenLight => locale.tr("Amethyst · 凝脂紫晶浅色", "Amethyst · Porcelain Light"),
+            Self::IdeaDarcula => locale.tr("JetBrains New UI · 深色", "JetBrains New UI · Dark"),
+            Self::IdeaLight => locale.tr("JetBrains New UI · 浅色", "JetBrains New UI · Light"),
+            Self::VscodeDark => locale.tr("VS Code · 深色", "VS Code · Dark"),
+            Self::VscodeLight => locale.tr("VS Code · 浅色", "VS Code · Light"),
+            Self::GithubDark => locale.tr("GitHub · 深色", "GitHub · Dark"),
+            Self::GithubLight => locale.tr("GitHub · 浅色", "GitHub · Light"),
+            Self::OneDark => locale.tr("Atom / VS Code · 深色", "Atom / VS Code · Dark"),
+            Self::Nord => locale.tr("Arctic · 深色", "Arctic · Dark"),
+        }
     }
 }
 
@@ -472,33 +508,11 @@ impl ThemeDescriptor for PreenTheme {
     }
 
     fn name(self) -> &'static str {
-        match self {
-            Self::PreenDark => "默认深色",
-            Self::PreenLight => "默认浅色",
-            Self::IdeaDarcula => "IDEA Darcula",
-            Self::IdeaLight => "IDEA Light",
-            Self::VscodeDark => "VS Code Dark+",
-            Self::VscodeLight => "VS Code Light+",
-            Self::GithubDark => "GitHub Dark",
-            Self::GithubLight => "GitHub Light",
-            Self::OneDark => "One Dark Pro",
-            Self::Nord => "Nord",
-        }
+        self.name_localized(UiLocale::ZhCn)
     }
 
     fn subtitle(self) -> &'static str {
-        match self {
-            Self::PreenDark => "Amethyst · 紫晶深色",
-            Self::PreenLight => "Amethyst · 凝脂紫晶浅色",
-            Self::IdeaDarcula => "JetBrains New UI · 深色",
-            Self::IdeaLight => "JetBrains New UI · 浅色",
-            Self::VscodeDark => "VS Code · 深色",
-            Self::VscodeLight => "VS Code · 浅色",
-            Self::GithubDark => "GitHub · 深色",
-            Self::GithubLight => "GitHub · 浅色",
-            Self::OneDark => "Atom / VS Code · 深色",
-            Self::Nord => "Arctic · 深色",
-        }
+        self.subtitle_localized(UiLocale::ZhCn)
     }
 
     fn palette(self) -> ThemePalette {
@@ -546,7 +560,46 @@ mod tests {
             assert_eq!(frosted.text.a, 1.0);
             assert_eq!(PreenTheme::from_id(theme.as_str()), Some(theme));
         }
-        assert_eq!(PreenTheme::PreenDark.toggled_mode_pair(), PreenTheme::PreenLight);
-        assert_eq!(PreenTheme::PreenLight.toggled_mode_pair(), PreenTheme::PreenDark);
+        assert_eq!(
+            PreenTheme::PreenDark.toggled_mode_pair(),
+            PreenTheme::PreenLight
+        );
+        assert_eq!(
+            PreenTheme::PreenLight.toggled_mode_pair(),
+            PreenTheme::PreenDark
+        );
+    }
+
+    #[test]
+    fn theme_and_filter_labels_are_bilingual_and_non_empty() {
+        for filter in ThemeFilter::ALL {
+            let zh = filter.label_localized(UiLocale::ZhCn);
+            let en = filter.label_localized(UiLocale::EnUs);
+            assert!(!zh.trim().is_empty());
+            assert!(!en.trim().is_empty());
+            assert_ne!(
+                zh, en,
+                "ThemeFilter::{filter:?} must differ between ZH and EN"
+            );
+        }
+        for theme in PreenTheme::ALL {
+            for loc in UiLocale::ALL {
+                assert!(!theme.name_localized(loc).trim().is_empty());
+                assert!(!theme.subtitle_localized(loc).trim().is_empty());
+            }
+            assert_ne!(
+                theme.subtitle_localized(UiLocale::ZhCn),
+                theme.subtitle_localized(UiLocale::EnUs),
+                "Theme {theme:?} subtitle must localize between ZH and EN"
+            );
+        }
+        assert_ne!(
+            PreenTheme::PreenDark.name_localized(UiLocale::ZhCn),
+            PreenTheme::PreenDark.name_localized(UiLocale::EnUs)
+        );
+        assert_ne!(
+            PreenTheme::PreenLight.name_localized(UiLocale::ZhCn),
+            PreenTheme::PreenLight.name_localized(UiLocale::EnUs)
+        );
     }
 }

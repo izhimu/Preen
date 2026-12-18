@@ -3,15 +3,37 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::Result;
-use serde_json::{Map, Value};
 
-use super::{AgentAdapter, mutate_json_mcp_servers, read_json_mcp_servers};
+use super::{
+    AgentAdapter,
+    json_util::{
+        DisabledFieldStyle, JsonMcpSchema, JsonTransportWriteStyle, ReadMcpServer,
+        mutate_json_mcp_server_with_schema, read_json_mcp_servers_with_schema,
+        resolve_adapter_detection,
+    },
+};
 use crate::{
-    core::model::{AgentId, McpServerEntry, McpTransport},
+    core::model::{AgentId, DetectionStatus, McpServerEntry},
     platform::PreenPaths,
+    secret::EnvVarSyntax,
 };
 
 pub struct WindsurfAdapter;
+
+const WINDSURF_SCHEMA: JsonMcpSchema = JsonMcpSchema {
+    root_key: "mcpServers",
+    env_syntax: EnvVarSyntax::DollarEnvBrace,
+    prefer_gemini_http_url: false,
+    accept_zed_nested_command: false,
+    disabled_style: DisabledFieldStyle::None,
+    write_style: JsonTransportWriteStyle::WindsurfServerUrl,
+};
+
+impl WindsurfAdapter {
+    fn windsurf_dir(paths: &PreenPaths) -> PathBuf {
+        paths.home_dir.join(".codeium").join("windsurf")
+    }
+}
 
 impl AgentAdapter for WindsurfAdapter {
     fn id(&self) -> AgentId {
@@ -19,23 +41,28 @@ impl AgentAdapter for WindsurfAdapter {
     }
 
     fn config_path(&self, paths: &PreenPaths) -> PathBuf {
-        paths
-            .home_dir
-            .join(".codeium")
-            .join("windsurf")
-            .join("mcp_config.json")
+        Self::windsurf_dir(paths).join("mcp_config.json")
     }
 
-    fn skills_dir(&self, paths: &PreenPaths) -> PathBuf {
-        paths
-            .home_dir
-            .join(".codeium")
-            .join("windsurf")
-            .join("skills")
+    fn skills_dir(&self, paths: &PreenPaths) -> Option<PathBuf> {
+        Some(Self::windsurf_dir(paths).join("skills"))
     }
 
-    fn read_mcp_servers(&self, paths: &PreenPaths) -> Result<BTreeMap<String, McpServerEntry>> {
-        read_json_mcp_servers(&self.config_path(paths), false)
+    fn project_skills_rel_dir(&self) -> Option<&'static str> {
+        Some(".windsurf/skills")
+    }
+
+    fn detection_status(&self, paths: &PreenPaths) -> DetectionStatus {
+        let dir = Self::windsurf_dir(paths);
+        let configured = dir.join("mcp_config.json").exists() || dir.join("skills").exists();
+        resolve_adapter_detection(paths, self.id(), configured, dir.exists())
+    }
+
+    fn read_mcp_servers_detailed(
+        &self,
+        paths: &PreenPaths,
+    ) -> Result<BTreeMap<String, ReadMcpServer>> {
+        read_json_mcp_servers_with_schema(&self.config_path(paths), &WINDSURF_SCHEMA)
     }
 
     fn upsert_or_remove_mcp(
@@ -45,57 +72,13 @@ impl AgentAdapter for WindsurfAdapter {
         entry: Option<&McpServerEntry>,
         backup_retention: usize,
     ) -> Result<()> {
-        let payload = entry.map(serialize_windsurf_mcp);
-        mutate_json_mcp_servers(
+        mutate_json_mcp_server_with_schema(
             &self.config_path(paths),
             &paths.agent_backup_dir(self.id()),
             backup_retention,
             server_id,
-            payload,
+            entry,
+            &WINDSURF_SCHEMA,
         )
     }
-}
-
-fn serialize_windsurf_mcp(entry: &McpServerEntry) -> Value {
-    let mut obj = Map::new();
-    match entry.transport {
-        McpTransport::Stdio => {
-            if let Some(cmd) = &entry.command {
-                obj.insert("command".into(), Value::String(cmd.clone()));
-            }
-            if !entry.args.is_empty() {
-                obj.insert(
-                    "args".into(),
-                    Value::Array(
-                        entry
-                            .args
-                            .iter()
-                            .cloned()
-                            .map(Value::String)
-                            .collect(),
-                    ),
-                );
-            }
-            if !entry.env.is_empty() {
-                let mut env_map = Map::new();
-                for (k, v) in &entry.env {
-                    env_map.insert(k.clone(), Value::String(v.clone()));
-                }
-                obj.insert("env".into(), Value::Object(env_map));
-            }
-        }
-        McpTransport::Http | McpTransport::Sse => {
-            if let Some(url) = &entry.url {
-                obj.insert("serverUrl".into(), Value::String(url.clone()));
-            }
-            if !entry.headers.is_empty() {
-                let mut hdr_map = Map::new();
-                for (k, v) in &entry.headers {
-                    hdr_map.insert(k.clone(), Value::String(v.clone()));
-                }
-                obj.insert("headers".into(), Value::Object(hdr_map));
-            }
-        }
-    }
-    Value::Object(obj)
 }

@@ -44,22 +44,19 @@ pub struct Updater {
 impl Default for Updater {
     fn default() -> Self {
         #[cfg(target_os = "linux")]
-        let (installation, hint) = match linux::Installation::detect() {
-            Ok(value) => (Some(Arc::new(value)), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
+        let (installation, supported, hint) = match linux::Installation::detect() {
+            Ok(value) => (Some(Arc::new(value)), true, None),
+            Err(_) if option_env!("PREEN_RELEASE_BUILD").is_none() => (None, false, None),
+            Err(error) => (None, false, Some(format!("{error:#}"))),
         };
-        #[cfg(windows)]
-        let hint = Some(
-            "请在 GitHub Releases 下载与当前安装方式对应的 MSI、Setup.exe 或便携 ZIP。".to_owned(),
-        );
-        #[cfg(target_os = "macos")]
-        let hint = Some("请下载对应架构的 DMG，退出 Preen 后替换应用。".to_owned());
+        #[cfg(not(target_os = "linux"))]
+        let (supported, hint) = (false, None);
         Self {
             state: Arc::new(Mutex::new(State {
                 snapshot: UpdateSnapshot {
                     current_version: VERSION.into(),
                     target_version: None,
-                    supported: hint.is_none(),
+                    supported,
                     phase: UpdatePhase::Idle,
                     downloaded_bytes: None,
                     total_bytes: None,
@@ -142,7 +139,7 @@ impl Updater {
             Ok(Check::Available(release)) => {
                 state.available(release);
                 (!state.snapshot.supported)
-                    .then(|| "当前为源码或非包管理构建，请通过 GitHub Releases 下载升级。".into())
+                    .then(|| "请通过 GitHub Releases 下载新版本安装包完成升级".into())
             }
             Err(error) => {
                 if let Some((prev_snapshot, prev_release)) = previous {

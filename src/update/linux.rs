@@ -262,10 +262,7 @@ impl Format {
         match self {
             Self::Deb => {
                 let owner = output(Command::new("/usr/bin/dpkg-query").arg("-S").arg(path))?;
-                ensure!(
-                    owner == "preen: /usr/bin/preen",
-                    "当前文件不属于 Preen DEB"
-                );
+                ensure!(owner == "preen: /usr/bin/preen", "当前文件不属于 Preen DEB");
                 let state = output(Command::new("/usr/bin/dpkg-query").args([
                     "-W",
                     "-f=${Status} ${Version} ${Architecture}",

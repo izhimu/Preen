@@ -1,40 +1,40 @@
-//! All overlays for Preen: the unified `920x640px` Quaker-style Master-Detail Settings Workbench
-//! (`settings_workbench_modal` with 4 categories including Bilingual switch & Software Updates),
-//! single-Agent batch toggle drawer, 3-mode Skill local/Git/create modal, Skill metadata edit
-//! modal, MCP server add/edit modal, and danger confirmation alert dialogs.
+//! Task-scoped overlays for Preen: modal dispatcher, single-Agent batch toggle drawer (with
+//! search & Enable/Disable All), 3-mode Skill local/Git/create modal, Skill metadata edit modal,
+//! Dual-Mode MCP Editor (`Form` with structured KV rows & inline live handshake probe, plus
+//! `Paste JSON` multi-server snippet import), and danger confirmation alert dialogs.
 
 use std::path::Path;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, Corners, FontWeight, PathPromptOptions, Pixels,
-    SharedString, div, prelude::*, px,
+    AnyElement, Context, Corners, FontWeight, MouseButton, PathPromptOptions, Pixels, SharedString,
+    div, prelude::*, px,
 };
 use perch_ui::{
-    IconName, ThemeDescriptor, ThemePalette,
+    Color, IconName, ThemePalette,
     components::{
-        ButtonSize, ButtonVariant, SettingsWorkbenchFooter, ToggleBadgeTone, alert_dialog_overlay,
-        button, button_with_spinner, ergonomic_switch_tile, key_hint, modal_overlay,
-        radio_option_card, segmented_pill_group, segmented_pill_item_sized, settings_kv_row,
-        settings_nav_item, settings_page_header, settings_section_card, settings_workbench_modal,
-        theme_swatch_card, toggle_option_card,
+        ButtonSize, ButtonVariant, alert_dialog_overlay, apply_stateful_corners, button,
+        button_with_spinner, ergonomic_switch_tile, modal_overlay, segmented_pill_group,
+        segmented_pill_item_sized, status_dot, toggle_chip,
     },
-    motion::{
-        DURATION_FAST, animated_enter, ease_out_cubic, env_reduce_motion, is_reduced, lerp_px,
-        set_reduced,
-    },
+    icons::svg_icon,
     ui_length,
 };
 
 use crate::{
-    adapters::adapter_for,
-    core::model::{AgentId, McpTransport, MountPolicy},
-    gui::{
-        shell::{compositor_supports_window_blur, refresh_compositor_window_blur_support},
-        state::{ActiveModal, SettingsCategory, SkillModalMode, UiLocale, ZOOM_RANGE},
-        theme::{PreenTheme, ThemeFilter},
-        views::{PreenAppView, mod_shortcut_prefix},
+    adapters::parse_mcp_json_snippet,
+    core::{
+        agent_manager::ManagedAgentId,
+        model::{AgentId, McpTransport},
+        provider_quota::QuotaWindowKind,
+        workflow::WorkflowStageKind,
     },
-    update::{RELEASES_PAGE, UpdatePhase, format_bytes},
+    gui::{
+        state::{
+            ActiveModal, AgentBatchTab, McpEditorMode, SkillListFilter, SkillModalMode, UiLocale,
+        },
+        views::{PreenAppView, centered_segmented_pill_item},
+    },
+    secret::mask_display_value,
 };
 
 impl PreenAppView {
@@ -51,15 +51,29 @@ impl PreenAppView {
             ActiveModal::Settings => {
                 self.render_settings_workbench(p, progress, interactive, scrim_corners, cx)
             }
+            ActiveModal::CommandPalette => {
+                self.render_command_palette_modal(p, progress, interactive, scrim_corners, cx)
+            }
+            ActiveModal::SyncPreview => {
+                self.render_sync_preview_modal(p, progress, interactive, scrim_corners, cx)
+            }
+            ActiveModal::SkillSources => {
+                self.render_skill_sources_modal(p, progress, interactive, scrim_corners, cx)
+            }
             ActiveModal::AgentBatch(agent) => {
                 self.render_agent_batch_modal(p, *agent, progress, interactive, scrim_corners, cx)
             }
             ActiveModal::SkillCreateOrImport => {
                 self.render_skill_modal(p, progress, interactive, scrim_corners, cx)
             }
-            ActiveModal::SkillEditMeta { skill_id } => {
-                self.render_skill_edit_meta_modal(p, skill_id, progress, interactive, scrim_corners, cx)
-            }
+            ActiveModal::SkillEditMeta { skill_id } => self.render_skill_edit_meta_modal(
+                p,
+                skill_id,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
             ActiveModal::McpEditor { editing_id } => self.render_mcp_editor_modal(
                 p,
                 editing_id.as_deref(),
@@ -68,6 +82,64 @@ impl PreenAppView {
                 scrim_corners,
                 cx,
             ),
+            ActiveModal::ProviderEditor { editing_id } => self.render_provider_editor_modal(
+                p,
+                editing_id.as_deref(),
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveModal::ModelEditor {
+                provider_id,
+                editing_model_id,
+            } => self.render_model_editor_modal(
+                p,
+                provider_id,
+                editing_model_id.as_deref(),
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveModal::WorkflowEditor { editing_id } => self.render_workflow_editor_modal(
+                p,
+                editing_id.as_deref(),
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveModal::WorkflowStageEditor {
+                workflow_id,
+                editing_index,
+            } => self.render_workflow_stage_editor_modal(
+                p,
+                workflow_id,
+                *editing_index,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
+            ActiveModal::RoutingRoleEditor { editing_role } => self
+                .render_routing_role_editor_modal(
+                    p,
+                    editing_role.as_deref(),
+                    progress,
+                    interactive,
+                    scrim_corners,
+                    cx,
+                ),
+            ActiveModal::RoleCandidateEditor { role_id } => self
+                .render_role_candidate_editor_modal(
+                    p,
+                    role_id,
+                    progress,
+                    interactive,
+                    scrim_corners,
+                    cx,
+                ),
             ActiveModal::ConfirmDeleteSkill { skill_id } => self.render_confirm_delete_skill(
                 p,
                 skill_id,
@@ -84,1014 +156,43 @@ impl PreenAppView {
                 scrim_corners,
                 cx,
             ),
+            ActiveModal::ConfirmDeleteProvider { provider_id } => self
+                .render_confirm_delete_provider(
+                    p,
+                    provider_id,
+                    progress,
+                    interactive,
+                    scrim_corners,
+                    cx,
+                ),
+            ActiveModal::ConfirmDeleteWorkflow { workflow_id } => self
+                .render_confirm_delete_workflow(
+                    p,
+                    workflow_id,
+                    progress,
+                    interactive,
+                    scrim_corners,
+                    cx,
+                ),
+            ActiveModal::ConfirmUninstallAgent { agent } => self
+                .render_confirm_uninstall_agent_modal(
+                    p,
+                    *agent,
+                    progress,
+                    interactive,
+                    scrim_corners,
+                    cx,
+                ),
+            ActiveModal::ConfirmResetAgentData { agent } => self
+                .render_confirm_reset_agent_data_modal(
+                    p,
+                    *agent,
+                    progress,
+                    interactive,
+                    scrim_corners,
+                    cx,
+                ),
         }
-    }
-
-    fn render_settings_workbench(
-        &self,
-        p: &ThemePalette,
-        progress: f32,
-        interactive: bool,
-        scrim_corners: Corners<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let loc = self.ui_prefs.locale;
-        let cat = self.runtime.settings_category;
-        let reduced = is_reduced(cx);
-        let detected_cnt = self
-            .runtime
-            .scan_report
-            .agents
-            .iter()
-            .filter(|a| a.detected)
-            .count();
-        let total_assets = self.config.skills.len() + self.config.mcp_servers.len();
-        let update_snap = self.updater.snapshot();
-        let has_update_dot = matches!(
-            update_snap.phase,
-            UpdatePhase::Available
-                | UpdatePhase::Downloading
-                | UpdatePhase::Verifying
-                | UpdatePhase::Installing
-                | UpdatePhase::ReadyToRestart
-        ) || update_snap.target_version.is_some();
-
-        let nav_specs = [
-            (
-                SettingsCategory::Appearance,
-                IconName::Layers,
-                loc.tr("外观与交互", "Appearance"),
-                None,
-            ),
-            (
-                SettingsCategory::MountAndBackup,
-                IconName::Sliders,
-                loc.tr("挂载与备份", "Mount & Backup"),
-                None,
-            ),
-            (
-                SettingsCategory::AgentPaths,
-                IconName::Activity,
-                loc.tr("客户端与恢复", "Clients & Recovery"),
-                None,
-            ),
-            (
-                SettingsCategory::Updates,
-                IconName::Download,
-                loc.tr("软件更新", "Updates"),
-                has_update_dot.then_some(p.accent),
-            ),
-        ];
-        let nav_items: Vec<AnyElement> = nav_specs
-            .into_iter()
-            .map(|(item_cat, icon, label, dot)| {
-                settings_nav_item(
-                    p,
-                    ("preen-settings-cat", item_cat.index()),
-                    icon,
-                    label,
-                    cat == item_cat,
-                    dot,
-                    cx.listener(move |this, _, _, cx| {
-                        if interactive {
-                            this.runtime.settings_category = item_cat;
-                            cx.notify();
-                        }
-                    }),
-                )
-            })
-            .collect();
-
-        let footer = SettingsWorkbenchFooter {
-            status_color: if detected_cnt > 0 {
-                p.success_bright
-            } else {
-                p.muted
-            },
-            status_pulse: (!reduced && detected_cnt > 0).then_some(0.65),
-            status_text: match loc {
-                UiLocale::ZhCn => format!("{detected_cnt}/{} 客户端就绪", AgentId::ALL.len()).into(),
-                UiLocale::EnUs => format!("{detected_cnt}/{} clients ready", AgentId::ALL.len()).into(),
-            },
-            summary_text: match loc {
-                UiLocale::ZhCn => format!("{total_assets} 项资产").into(),
-                UiLocale::EnUs => format!("{total_assets} assets").into(),
-            },
-            version_text: format!("Preen v{}", env!("CARGO_PKG_VERSION")).into(),
-        };
-
-        let raw_pane = match cat {
-            SettingsCategory::Appearance => self.render_settings_appearance_pane(p, cx),
-            SettingsCategory::MountAndBackup => self.render_settings_mount_pane(p, cx),
-            SettingsCategory::AgentPaths => self.render_settings_agent_paths_pane(p, cx),
-            SettingsCategory::Updates => self.render_settings_updates_pane(p, cx),
-        };
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(raw_pane)));
-        let animated_pane = animated_enter(
-            ("preen-settings-pane-enter", cat.index()),
-            DURATION_FAST,
-            ease_out_cubic,
-            move |delta| {
-                let inner = slot.borrow_mut().take().unwrap_or_else(div);
-                div()
-                    .w_full()
-                    .opacity(delta)
-                    .mt(lerp_px(4.0, 0.0, delta))
-                    .child(inner)
-                    .into_any_element()
-            },
-        );
-
-        settings_workbench_modal(
-            p,
-            "preen-settings-workbench",
-            loc.tr("软件设置", "Settings"),
-            loc.tr(
-                "管理紫晶工作台外观、中英语言、界面缩放、技能软链策略与版本升级",
-                "Manage Amethyst workbench theme, language, UI zoom, skill mount policy, and updates",
-            ),
-            "PREFERENCES",
-            cat.index(),
-            nav_items,
-            footer,
-            animated_pane,
-            None,
-            progress,
-            interactive,
-            scrim_corners,
-            cx.listener(|this, _, window, cx| {
-                this.close_modal(window, cx);
-            }),
-        )
-        .into_any_element()
-    }
-
-    fn render_settings_appearance_pane(
-        &self,
-        p: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let loc = self.ui_prefs.locale;
-        let active_theme = self.ui_prefs.theme;
-        let filter = self.runtime.theme_filter;
-        let zoom = self.ui_prefs.zoom_percent;
-        let blur_supported = compositor_supports_window_blur();
-        let forced_motion = env_reduce_motion();
-        let mod_prefix = mod_shortcut_prefix();
-
-        let filter_pills: Vec<AnyElement> = ThemeFilter::ALL
-            .into_iter()
-            .map(|f| {
-                segmented_pill_item_sized(
-                    p,
-                    ("preen-theme-filter", f.index()),
-                    f.label(),
-                    None,
-                    filter == f,
-                    None,
-                    false,
-                    10.0,
-                    4.0,
-                    12.0,
-                    cx.listener(move |this, _, _, cx| {
-                        this.runtime.theme_filter = f;
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect();
-
-        let locale_pills: Vec<AnyElement> = UiLocale::ALL
-            .into_iter()
-            .map(|lang| {
-                segmented_pill_item_sized(
-                    p,
-                    ("preen-locale-pill", lang.index()),
-                    lang.label(),
-                    None,
-                    loc == lang,
-                    None,
-                    false,
-                    11.0,
-                    4.5,
-                    12.0,
-                    cx.listener(move |this, _, _, cx| {
-                        this.apply_locale(lang, cx);
-                    }),
-                )
-            })
-            .collect();
-
-        let filtered: Vec<PreenTheme> = PreenTheme::ALL
-            .into_iter()
-            .filter(|cand| filter.matches(*cand))
-            .collect();
-
-        let mut theme_grid = div().w_full().flex().flex_col().gap(ui_length(10.0));
-        for pair in filtered.chunks(2) {
-            let mut row = div().w_full().flex().gap(ui_length(10.0));
-            for &cand in pair {
-                let swatch_p = cand.palette();
-                let default_badge =
-                    (cand == PreenTheme::PreenDark).then(|| loc.tr("默认", "Default").into());
-                row = row.child(theme_swatch_card(
-                    p,
-                    ("preen-theme-swatch", cand as usize),
-                    &swatch_p,
-                    cand.name(),
-                    cand.subtitle(),
-                    default_badge,
-                    cand == active_theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.apply_theme(cand, cx);
-                    }),
-                ));
-            }
-            if pair.len() == 1 {
-                row = row.child(div().flex_1().min_w_0());
-            }
-            theme_grid = theme_grid.child(row);
-        }
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(ui_length(20.0))
-            .child(settings_page_header(
-                p,
-                loc.tr("外观与交互", "Appearance & Interaction"),
-                loc.tr(
-                    "管理界面主题、显示语言、全局缩放、合成器背景高斯模糊、界面动效与键盘快捷键。",
-                    "Manage workbench theme, language, global zoom, compositor backdrop blur, motion, and shortcuts.",
-                ),
-                None,
-            ))
-            .child(
-                settings_section_card(p, loc.tr("界面主题", "Workbench Theme"))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(ui_length(12.0))
-                                    .text_color(p.muted.to_hsla())
-                                    .child(loc.tr(
-                                        "提供 10 套工作台主题，默认采用紫晶深色 / 凝脂紫晶浅色（Amethyst）配方，切换后立即生效。",
-                                        "10 validated palettes led by Preen Amethyst Dark & Light. Changes apply immediately.",
-                                    )),
-                            )
-                            .child(segmented_pill_group(
-                                p,
-                                "preen-theme-filter-bar",
-                                filter.index(),
-                                false,
-                                filter_pills,
-                            )),
-                    )
-                    .child(theme_grid)
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(12.0))
-                            .child(
-                                div()
-                                    .text_size(ui_length(12.0))
-                                    .text_color(p.muted.to_hsla())
-                                    .child(format!(
-                                        "{}：{}（{}）",
-                                        loc.tr("当前主题", "Current"),
-                                        active_theme.name(),
-                                        active_theme.subtitle()
-                                    )),
-                            )
-                            .child(button(
-                                "preen-reset-theme-btn",
-                                p,
-                                loc.tr("恢复默认主题", "Reset Default"),
-                                ButtonVariant::Outline,
-                                ButtonSize::Small,
-                                None,
-                                false,
-                                active_theme == PreenTheme::PreenDark,
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    this.apply_theme(PreenTheme::PreenDark, cx);
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                settings_section_card(p, loc.tr("语言、缩放与窗口动效", "Language, Zoom & Motion"))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(ui_length(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text.to_hsla())
-                                            .child(loc.tr("界面语言", "Interface Language")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(11.8))
-                                            .text_color(p.muted.to_hsla())
-                                            .child(loc.tr(
-                                                "实时切换工作台导航、详情页与设置文案语言。",
-                                                "Switch workbench navigation, detail panes, and settings language live.",
-                                            )),
-                                    ),
-                            )
-                            .child(segmented_pill_group(
-                                p,
-                                "preen-locale-group",
-                                loc.index(),
-                                false,
-                                locale_pills,
-                            )),
-                    )
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(ui_length(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text.to_hsla())
-                                            .child(loc.tr("全局界面缩放", "Global UI Zoom")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(11.8))
-                                            .text_color(p.muted.to_hsla())
-                                            .child(loc.tr(
-                                                "基于 16px 动态基准调整界面字号与控件密度（85% – 125%）。",
-                                                "Scale typography and spacing smoothly from a 16px base (85% – 125%).",
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(ui_length(8.0))
-                                    .child(button(
-                                        "preen-zoom-dec",
-                                        p,
-                                        "−",
-                                        ButtonVariant::Outline,
-                                        ButtonSize::Small,
-                                        None,
-                                        false,
-                                        zoom <= *ZOOM_RANGE.start(),
-                                        None,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.step_zoom(-5, cx);
-                                        }),
-                                    ))
-                                    .child(
-                                        div()
-                                            .w(ui_length(52.0))
-                                            .font_family("monospace")
-                                            .text_size(ui_length(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text.to_hsla())
-                                            .flex()
-                                            .justify_center()
-                                            .child(format!("{zoom}%")),
-                                    )
-                                    .child(button(
-                                        "preen-zoom-inc",
-                                        p,
-                                        "+",
-                                        ButtonVariant::Outline,
-                                        ButtonSize::Small,
-                                        None,
-                                        false,
-                                        zoom >= *ZOOM_RANGE.end(),
-                                        None,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.step_zoom(5, cx);
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(toggle_option_card(
-                        p,
-                        "preen-toggle-window-blur",
-                        self.ui_prefs.window_blur && blur_supported,
-                        loc.tr("窗口背景高斯模糊", "Compositor Backdrop Blur"),
-                        Some(if blur_supported {
-                            (
-                                loc.tr("毛玻璃合成", "Frosted Active").into(),
-                                ToggleBadgeTone::Success,
-                            )
-                        } else {
-                            (
-                                loc.tr("已安全回退实色", "Opaque Fallback").into(),
-                                ToggleBadgeTone::Amber,
-                            )
-                        }),
-                        if blur_supported {
-                            loc.tr(
-                                "启用系统合成器级背景毛玻璃与半透明明度层次。",
-                                "Enable OS compositor frosted backdrop and translucent surface ladder.",
-                            )
-                        } else {
-                            loc.tr(
-                                "当前桌面合成器未广播背景模糊能力，已自动回退为不透明实色以保障文字清晰度。",
-                                "Current compositor does not advertise blur; safely fallen back to opaque surfaces.",
-                            )
-                        },
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            let supported = refresh_compositor_window_blur_support();
-                            if supported {
-                                this.ui_prefs.window_blur = !this.ui_prefs.window_blur;
-                                let _ = this.ui_prefs.save(&this.paths);
-                            } else {
-                                let msg = this.ui_prefs.locale.tr(
-                                    "当前桌面合成器未启用背景模糊，已保持实色回退",
-                                    "Backdrop blur unavailable on current compositor; keeping opaque fallback",
-                                );
-                                this.show_toast(msg, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toggle_option_card(
-                        p,
-                        "preen-toggle-reduce-motion",
-                        forced_motion || self.ui_prefs.reduce_motion,
-                        loc.tr("减弱界面动画", "Reduce Motion"),
-                        forced_motion.then_some((
-                            loc.tr("环境变量覆盖", "Env Override").into(),
-                            ToggleBadgeTone::Amber,
-                        )),
-                        loc.tr(
-                            "关闭环境呼吸脉冲与滑动过渡，界面状态切换瞬时完成。",
-                            "Disable ambient breathing pulses and slide transitions for instant state switches.",
-                        ),
-                        None,
-                        cx.listener(move |this, _, _, cx| {
-                            if forced_motion {
-                                return;
-                            }
-                            this.ui_prefs.reduce_motion = !this.ui_prefs.reduce_motion;
-                            set_reduced(cx, this.ui_prefs.reduce_motion);
-                            let _ = this.ui_prefs.save(&this.paths);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                settings_section_card(p, loc.tr("键盘导航参考", "Keyboard Shortcuts")).child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .gap_x(ui_length(22.0))
-                        .gap_y(ui_length(10.0))
-                        .child(key_hint(
-                            p,
-                            format!("{mod_prefix},"),
-                            loc.tr("打开或关闭软件设置", "Toggle Settings"),
-                        ))
-                        .child(key_hint(
-                            p,
-                            format!("{mod_prefix}1..3"),
-                            loc.tr("切换总览 / Skills / MCP", "Switch Overview / Skills / MCP"),
-                        ))
-                        .child(key_hint(
-                            p,
-                            format!("{mod_prefix}D"),
-                            loc.tr("切换深浅色主题", "Toggle Dark / Light"),
-                        ))
-                        .child(key_hint(
-                            p,
-                            "/",
-                            loc.tr("聚焦当前视图搜索框", "Focus Search"),
-                        ))
-                        .child(key_hint(p, "Tab", loc.tr("键盘焦点导航", "Focus Navigation")))
-                        .child(key_hint(
-                            p,
-                            "Esc",
-                            loc.tr("关闭弹窗或清空搜索", "Dismiss Modal / Clear Search"),
-                        )),
-                ),
-            )
-    }
-
-    fn render_settings_mount_pane(&self, p: &ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let loc = self.ui_prefs.locale;
-        let policy = self.config.settings.mount_policy;
-        let retention = self.config.settings.backup_retention;
-        let retention_choices: [usize; 3] = [5, 10, 20];
-        let active_ret_idx = retention_choices
-            .iter()
-            .position(|&v| v == retention)
-            .unwrap_or(1);
-
-        let retention_pills: Vec<AnyElement> = retention_choices
-            .into_iter()
-            .enumerate()
-            .map(|(idx, count)| {
-                let label = match loc {
-                    UiLocale::ZhCn => format!("保留 {count} 份"),
-                    UiLocale::EnUs => format!("Keep {count}"),
-                };
-                segmented_pill_item_sized(
-                    p,
-                    ("preen-retention-pill", idx),
-                    label,
-                    None,
-                    active_ret_idx == idx,
-                    None,
-                    false,
-                    11.0,
-                    4.5,
-                    12.0,
-                    cx.listener(move |this, _, _, cx| {
-                        this.config.settings.backup_retention = count;
-                        let _ = this.config.save(&this.paths);
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect();
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(ui_length(20.0))
-            .child(settings_page_header(
-                p,
-                loc.tr("挂载与备份策略", "Mount & Backup Policy"),
-                loc.tr(
-                    "配置技能目录向各客户端挂载的文件系统方式，以及修改宿主配置前的滚动快照保留份数。",
-                    "Choose how Skills mount into client directories and how many rolling config backups are kept.",
-                ),
-                None,
-            ))
-            .child(
-                settings_section_card(p, loc.tr("技能目录挂载方式", "Skill Directory Mount Mode"))
-                    .child(radio_option_card(
-                        p,
-                        "mount-policy-symlink",
-                        loc.tr("符号链接优先（推荐）", "Symlink Preferred (Recommended)"),
-                        loc.tr(
-                            "在客户端 skills/ 下创建指向统一仓库的软链，编辑一次多端同步；Windows 无权限时自动回退复制。",
-                            "Create symlinks pointing to Preen's unified store; falls back to atomic copy on Windows without privilege.",
-                        ),
-                        policy == MountPolicy::SymlinkPreferred,
-                        cx.listener(|this, _, _, cx| {
-                            this.config.settings.mount_policy = MountPolicy::SymlinkPreferred;
-                            let _ = this.config.save(&this.paths);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(radio_option_card(
-                        p,
-                        "mount-policy-copy",
-                        loc.tr("原子目录复制", "Atomic Directory Copy"),
-                        loc.tr(
-                            "为目标客户端生成独立文件副本，适合跨文件系统或受限沙箱环境。",
-                            "Materialize isolated directory copies for cross-filesystem or restricted sandbox setups.",
-                        ),
-                        policy == MountPolicy::CopyOnly,
-                        cx.listener(|this, _, _, cx| {
-                            this.config.settings.mount_policy = MountPolicy::CopyOnly;
-                            let _ = this.config.save(&this.paths);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                settings_section_card(p, loc.tr("写前滚动备份", "Rolling Pre-Write Backups"))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(ui_length(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text.to_hsla())
-                                            .child(loc.tr("单客户端保留快照上限", "Snapshots Per Client")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(ui_length(11.8))
-                                            .text_color(p.muted.to_hsla())
-                                            .child(loc.tr(
-                                                "每次原位修改宿主配置前自动保存原文件快照，超出上限自动清理最早记录。",
-                                                "Automatically snapshot native client configs before every in-place edit.",
-                                            )),
-                                    ),
-                            )
-                            .child(segmented_pill_group(
-                                p,
-                                "preen-retention-group",
-                                active_ret_idx,
-                                false,
-                                retention_pills,
-                            )),
-                    )
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("备份存储根目录", "Backups Directory"),
-                        self.paths.shorten_home(&self.paths.backups_dir()),
-                        true,
-                        None,
-                    ))
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("统一技能仓库目录", "Unified Skills Store"),
-                        self.paths.shorten_home(&self.paths.skills_store_dir()),
-                        true,
-                        None,
-                    )),
-            )
-    }
-
-    fn render_settings_agent_paths_pane(
-        &self,
-        p: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let loc = self.ui_prefs.locale;
-        let mut container = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(ui_length(20.0))
-            .child(settings_page_header(
-                p,
-                loc.tr("客户端路径与备份恢复", "Client Paths & Snapshot Recovery"),
-                loc.tr(
-                    "检视本机 7 大 AI 客户端的原生配置文件与技能目录路径，支持随时从最近一次写前快照一键恢复。",
-                    "Inspect native config and skills paths across all 7 AI clients and restore the latest pre-write backup anytime.",
-                ),
-                None,
-            ));
-
-        for agent in AgentId::ALL {
-            let adapter = adapter_for(agent);
-            let cfg_path = adapter.config_path(&self.paths);
-            let skills_dir = adapter.skills_dir(&self.paths);
-            let cfg_raw = cfg_path.display().to_string();
-            let skills_raw = skills_dir.display().to_string();
-            let latest_bak = adapter.latest_backup(&self.paths);
-
-            let copy_cfg = button(
-                SharedString::from(format!("copy-agent-cfg-{}", agent.as_str())),
-                p,
-                loc.tr("复制", "Copy"),
-                ButtonVariant::Outline,
-                ButtonSize::Small,
-                Some(IconName::Copy),
-                false,
-                false,
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(cfg_raw.clone()));
-                    let msg = this
-                        .ui_prefs
-                        .locale
-                        .tr("已复制配置文件路径", "Copied config file path");
-                    this.show_toast(msg, cx);
-                }),
-            )
-            .into_any_element();
-
-            let copy_skills = button(
-                SharedString::from(format!("copy-agent-skills-{}", agent.as_str())),
-                p,
-                loc.tr("复制", "Copy"),
-                ButtonVariant::Outline,
-                ButtonSize::Small,
-                Some(IconName::Copy),
-                false,
-                false,
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(skills_raw.clone()));
-                    let msg = this
-                        .ui_prefs
-                        .locale
-                        .tr("已复制技能目录路径", "Copied skills folder path");
-                    this.show_toast(msg, cx);
-                }),
-            )
-            .into_any_element();
-
-            let backup_label = match &latest_bak {
-                Some(info) => match loc {
-                    UiLocale::ZhCn => format!("最近快照：{}", info.timestamp_label),
-                    UiLocale::EnUs => format!("Latest snapshot: {}", info.timestamp_label),
-                },
-                None => loc
-                    .tr("暂无快照（尚未修改过该配置）", "No snapshot yet (unmodified)")
-                    .to_string(),
-            };
-            let has_bak = latest_bak.is_some();
-            let restore_btn = button(
-                SharedString::from(format!("restore-agent-bak-{}", agent.as_str())),
-                p,
-                loc.tr("恢复最近备份", "Restore Latest"),
-                ButtonVariant::Outline,
-                ButtonSize::Small,
-                Some(IconName::History),
-                false,
-                !has_bak,
-                None,
-                cx.listener(move |this, _, _, cx| {
-                    this.restore_agent_latest_backup(agent, cx);
-                }),
-            )
-            .into_any_element();
-
-            container = container.child(
-                settings_section_card(p, agent.display_name())
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("MCP 配置文件", "MCP Config File"),
-                        self.paths.shorten_home(&cfg_path),
-                        true,
-                        Some(copy_cfg),
-                    ))
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("Skills 挂载目录", "Skills Directory"),
-                        self.paths.shorten_home(&skills_dir),
-                        true,
-                        Some(copy_skills),
-                    ))
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("配置快照状态", "Backup Status"),
-                        backup_label,
-                        false,
-                        Some(restore_btn),
-                    )),
-            );
-        }
-
-        container
-    }
-
-    fn render_settings_updates_pane(&self, p: &ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let loc = self.ui_prefs.locale;
-        let snap = self.updater.snapshot();
-        let is_checking = snap.phase == UpdatePhase::Checking;
-        let is_busy = matches!(
-            snap.phase,
-            UpdatePhase::Checking
-                | UpdatePhase::Downloading
-                | UpdatePhase::Verifying
-                | UpdatePhase::Installing
-        );
-
-        let phase_text = match snap.phase {
-            UpdatePhase::Idle => snap
-                .message
-                .clone()
-                .unwrap_or_else(|| loc.tr("点击「检查更新」查询 GitHub Releases 最新正式版本。", "Click Check for Updates to query GitHub Releases.").to_string()),
-            UpdatePhase::Checking => loc.tr("正在连接 GitHub Releases 检查更新…", "Querying GitHub Releases…").to_string(),
-            UpdatePhase::Available => match &snap.target_version {
-                Some(v) => match loc {
-                    UiLocale::ZhCn => format!("发现新版本 v{v}，校验通过后可安全升级。"),
-                    UiLocale::EnUs => format!("New release v{v} is available."),
-                },
-                None => loc.tr("发现可用新版本。", "New release available.").to_string(),
-            },
-            UpdatePhase::Downloading => {
-                let dl = snap.downloaded_bytes.unwrap_or(0);
-                let total = snap.total_bytes.unwrap_or(0);
-                if total > 0 {
-                    format!(
-                        "{} {} / {}",
-                        loc.tr("正在下载发行包：", "Downloading release:"),
-                        format_bytes(dl),
-                        format_bytes(total)
-                    )
-                } else {
-                    loc.tr("正在下载发行包…", "Downloading release…").to_string()
-                }
-            }
-            UpdatePhase::Verifying => loc.tr("正在校验 SHA-256 签名摘要…", "Verifying SHA-256 digest…").to_string(),
-            UpdatePhase::Installing => loc.tr("正在原子替换安装新版本…", "Installing update atomically…").to_string(),
-            UpdatePhase::ReadyToRestart => loc.tr("新版本已安装就绪，点击「立即重启」切换到新版桌面。", "Update installed! Click Restart Now to launch the new build.").to_string(),
-            UpdatePhase::Failed => snap
-                .message
-                .clone()
-                .unwrap_or_else(|| loc.tr("检查或下载更新失败", "Update check or download failed").to_string()),
-        };
-
-        let open_releases_btn = button(
-            "preen-open-github-releases",
-            p,
-            "GitHub Releases",
-            ButtonVariant::Outline,
-            ButtonSize::Small,
-            Some(IconName::Globe),
-            false,
-            false,
-            None,
-            cx.listener(|this, _, _, cx| {
-                this.open_url_in_browser(RELEASES_PAGE, cx);
-            }),
-        );
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(ui_length(20.0))
-            .child(settings_page_header(
-                p,
-                loc.tr("软件更新", "Software Updates"),
-                loc.tr(
-                    "连接 izhimu/Preen 官方 GitHub Releases 检查正式版本，支持 SHA-256 完整性校验与应用内平滑自更新。",
-                    "Check official izhimu/Preen GitHub Releases with SHA-256 verification and atomic self-update.",
-                ),
-                None,
-            ))
-            .child(
-                settings_section_card(p, loc.tr("版本状态", "Release Status"))
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("当前运行版本", "Current Version"),
-                        format!("Preen v{}", snap.current_version),
-                        true,
-                        None,
-                    ))
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(settings_kv_row(
-                        p,
-                        loc.tr("最新正式版本", "Latest Release"),
-                        snap.target_version
-                            .as_ref()
-                            .map(|v| format!("v{v}"))
-                            .unwrap_or_else(|| "—".to_string()),
-                        true,
-                        None,
-                    ))
-                    .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(ui_length(12.0))
-                                    .text_color(if snap.phase == UpdatePhase::Failed {
-                                        p.danger.to_hsla()
-                                    } else {
-                                        p.muted.to_hsla()
-                                    })
-                                    .child(phase_text),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(ui_length(8.0))
-                                    .when(snap.phase == UpdatePhase::Downloading, |row| {
-                                        row.child(button(
-                                            "preen-update-cancel-btn",
-                                            p,
-                                            loc.tr("取消", "Cancel"),
-                                            ButtonVariant::Outline,
-                                            ButtonSize::Small,
-                                            None,
-                                            false,
-                                            false,
-                                            None,
-                                            cx.listener(|this, _, _, cx| {
-                                                let _ = this.updater.cancel();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    })
-                                    .when(
-                                        snap.phase == UpdatePhase::Available && snap.supported,
-                                        |row| {
-                                            row.child(button(
-                                                "preen-update-install-btn",
-                                                p,
-                                                loc.tr("下载并安装", "Download & Install"),
-                                                ButtonVariant::Primary,
-                                                ButtonSize::Small,
-                                                Some(IconName::Download),
-                                                false,
-                                                false,
-                                                None,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.trigger_update_install(cx);
-                                                }),
-                                            ))
-                                        },
-                                    )
-                                    .when(snap.phase == UpdatePhase::ReadyToRestart, |row| {
-                                        row.child(button(
-                                            "preen-update-restart-btn",
-                                            p,
-                                            loc.tr("立即重启", "Restart Now"),
-                                            ButtonVariant::Primary,
-                                            ButtonSize::Small,
-                                            Some(IconName::Refresh),
-                                            false,
-                                            false,
-                                            None,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.trigger_update_restart(window, cx);
-                                            }),
-                                        ))
-                                    })
-                                    .child(button_with_spinner(
-                                        "preen-update-check-btn",
-                                        p,
-                                        if is_checking {
-                                            loc.tr("检查中…", "Checking…")
-                                        } else {
-                                            loc.tr("检查更新", "Check for Updates")
-                                        },
-                                        if snap.phase == UpdatePhase::Available && snap.supported
-                                            || snap.phase == UpdatePhase::ReadyToRestart
-                                        {
-                                            ButtonVariant::Outline
-                                        } else {
-                                            ButtonVariant::Primary
-                                        },
-                                        ButtonSize::Small,
-                                        Some(IconName::Refresh),
-                                        is_checking,
-                                        false,
-                                        is_busy,
-                                        None,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.trigger_update_check(cx);
-                                        }),
-                                    ))
-                                    .child(open_releases_btn),
-                            ),
-                    ),
-            )
     }
 
     fn render_agent_batch_modal(
@@ -1104,49 +205,130 @@ impl PreenAppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_prefs.locale;
+        let query = self
+            .batch_search_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_ascii_lowercase();
+        let supports_skills = agent.supports_skills();
+        let active_tab = if supports_skills {
+            self.runtime.agent_batch_tab
+        } else {
+            AgentBatchTab::Mcp
+        };
+        let status_filter = self.runtime.agent_batch_status_filter;
+
+        let summary = self
+            .runtime
+            .scan_report
+            .agents
+            .iter()
+            .find(|a| a.agent == agent);
+        let is_detected = summary.is_some_and(|s| s.detected);
+        let has_backup = summary.is_some_and(|s| s.has_backup);
+
+        // Build Skills data + 2-column grid tiles
+        let total_skills = self.config.skills.len();
+        let mut enabled_skills_total = 0usize;
         let mut skill_tiles: Vec<AnyElement> = Vec::new();
-        for (sid, entry) in &self.config.skills {
-            let is_on = entry.agents.contains(&agent);
-            let sid_click = sid.clone();
-            let sub = entry
-                .description
-                .clone()
-                .unwrap_or_else(|| loc.tr("本地 SKILL.md 技能包", "Local SKILL.md package").to_string());
-            skill_tiles.push(
-                ergonomic_switch_tile(
-                    p,
-                    SharedString::from(format!("batch-skill-tile-{agent}-{sid}")),
-                    is_on,
-                    false,
-                    sid.clone(),
-                    sub,
-                    None,
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_skill_on_agent(&sid_click, agent, !is_on, cx);
-                    }),
-                )
-                .into_any_element(),
-            );
+        if supports_skills {
+            for (sid, entry) in &self.config.skills {
+                let direct_on = entry.agents.contains(&agent);
+                let via_universal = !direct_on
+                    && is_detected
+                    && entry.universal
+                    && agent.supports_universal_skills();
+                let effective_on = direct_on || via_universal;
+                if effective_on {
+                    enabled_skills_total += 1;
+                }
+
+                match status_filter {
+                    SkillListFilter::All => {}
+                    SkillListFilter::Enabled if !effective_on => continue,
+                    SkillListFilter::Disabled if effective_on => continue,
+                    _ => {}
+                }
+
+                let raw_desc = entry.description.clone().unwrap_or_else(|| {
+                    loc.tr("本地 SKILL.md 技能包", "Local SKILL.md package")
+                        .to_string()
+                });
+                if !query.is_empty()
+                    && !sid.to_ascii_lowercase().contains(&query)
+                    && !raw_desc.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+
+                let badge_opt: Option<SharedString> = if direct_on {
+                    Some(loc.tr("直接挂载", "Direct").into())
+                } else if via_universal {
+                    Some(loc.tr("通用生效", "Universal").into())
+                } else {
+                    None
+                };
+                let sid_click = sid.clone();
+                skill_tiles.push(
+                    ergonomic_switch_tile(
+                        p,
+                        SharedString::from(format!("batch-skill-tile-{agent}-{sid}")),
+                        effective_on,
+                        false,
+                        sid.clone(),
+                        raw_desc,
+                        badge_opt,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_skill_on_agent(&sid_click, agent, !direct_on, cx);
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
         }
 
+        // Build MCP data + 2-column grid tiles
+        let total_mcps = self.config.mcp_servers.len();
+        let mut enabled_mcps_total = 0usize;
         let mut mcp_tiles: Vec<AnyElement> = Vec::new();
         for (mid, entry) in &self.config.mcp_servers {
             let is_on = entry.agents.contains(&agent);
+            if is_on {
+                enabled_mcps_total += 1;
+            }
+            match status_filter {
+                SkillListFilter::All => {}
+                SkillListFilter::Enabled if !is_on => continue,
+                SkillListFilter::Disabled if is_on => continue,
+                _ => {}
+            }
+
+            let sub = entry.endpoint_summary();
+            let tr_label = entry.transport.display_label();
+            if !query.is_empty()
+                && !mid.to_ascii_lowercase().contains(&query)
+                && !sub.to_ascii_lowercase().contains(&query)
+                && !tr_label.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let unsupported_sse = entry.transport == McpTransport::Sse && !agent.supports_sse();
             let mid_click = mid.clone();
-            let sub = format!(
-                "{} · {}",
-                entry.transport.display_label(),
-                entry.endpoint_summary()
-            );
             mcp_tiles.push(
                 ergonomic_switch_tile(
                     p,
                     SharedString::from(format!("batch-mcp-tile-{agent}-{mid}")),
                     is_on,
-                    false,
+                    unsupported_sse,
                     mid.clone(),
-                    sub,
-                    None,
+                    if unsupported_sse {
+                        loc.tr("不支持旧版 SSE 传输协议", "Legacy SSE unsupported")
+                            .to_string()
+                    } else {
+                        sub
+                    },
+                    Some(tr_label.into()),
                     cx.listener(move |this, _, _, cx| {
                         this.toggle_mcp_on_agent(&mid_click, agent, !is_on, cx);
                     }),
@@ -1155,97 +337,474 @@ impl PreenAppView {
             );
         }
 
-        let intro = match loc {
-            UiLocale::ZhCn => format!(
-                "针对 {}（{}）即时开关托管资产，切换后无需二次确认立即生效。",
-                agent.display_name(),
-                agent.subtitle()
-            ),
-            UiLocale::EnUs => format!(
-                "Toggle managed assets on {} ({}) immediately in-place.",
-                agent.display_name(),
-                agent.subtitle()
-            ),
+        let build_two_col_grid = |mut tiles: Vec<AnyElement>| -> gpui::Div {
+            let mut grid = div().w_full().flex().flex_col().gap(ui_length(9.0));
+            let mut iter = tiles.drain(..);
+            while let Some(left) = iter.next() {
+                let mut row = div().w_full().flex().gap(ui_length(10.0));
+                row = row.child(div().flex_1().min_w_0().child(left));
+                if let Some(right) = iter.next() {
+                    row = row.child(div().flex_1().min_w_0().child(right));
+                } else {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(row);
+            }
+            grid
         };
 
-        let body = div()
-            .id("agent-batch-modal-scroll")
-            .w_full()
-            .max_h(ui_length(460.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(ui_length(14.0))
-            .child(
-                div()
-                    .text_size(ui_length(12.0))
-                    .text_color(p.muted.to_hsla())
-                    .child(intro),
-            )
-            .child(
-                div()
-                    .text_size(ui_length(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text.to_hsla())
-                    .child(format!("Skills ({})", skill_tiles.len())),
-            )
-            .child(if skill_tiles.is_empty() {
-                div()
-                    .text_size(ui_length(12.0))
-                    .text_color(p.subtle_text.to_hsla())
-                    .child(loc.tr("暂无已纳管的 Skills", "No managed Skills yet"))
-                    .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(ui_length(8.0))
-                    .children(skill_tiles)
-                    .into_any_element()
+        let status_pills: Vec<AnyElement> = SkillListFilter::ALL
+            .into_iter()
+            .map(|f| {
+                centered_segmented_pill_item(
+                    p,
+                    ("agent-batch-status-pill", f.index()),
+                    f.label_localized(loc),
+                    status_filter == f,
+                    8.0,
+                    4.5,
+                    11.5,
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime.agent_batch_status_filter = f;
+                        cx.notify();
+                    }),
+                )
             })
-            .child(
-                div()
-                    .pt(ui_length(4.0))
-                    .text_size(ui_length(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text.to_hsla())
-                    .child(format!("{} ({})", loc.tr("MCP 服务", "MCP Servers"), mcp_tiles.len())),
-            )
-            .child(if mcp_tiles.is_empty() {
-                div()
-                    .text_size(ui_length(12.0))
-                    .text_color(p.subtle_text.to_hsla())
-                    .child(loc.tr("暂无已纳管的 MCP 服务", "No managed MCP servers yet"))
-                    .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(ui_length(8.0))
-                    .children(mcp_tiles)
-                    .into_any_element()
-            });
+            .collect();
+
+        let tab_pills: Vec<AnyElement> = if supports_skills {
+            vec![
+                segmented_pill_item_sized(
+                    p,
+                    "agent-batch-tab-skills",
+                    format!("Skills ({enabled_skills_total}/{total_skills})"),
+                    Some(IconName::FileText),
+                    active_tab == AgentBatchTab::Skills,
+                    None,
+                    false,
+                    12.0,
+                    5.0,
+                    12.0,
+                    cx.listener(|this, _, _, cx| {
+                        this.runtime.agent_batch_tab = AgentBatchTab::Skills;
+                        cx.notify();
+                    }),
+                ),
+                segmented_pill_item_sized(
+                    p,
+                    "agent-batch-tab-mcp",
+                    format!(
+                        "{} ({enabled_mcps_total}/{total_mcps})",
+                        loc.tr("MCP 服务", "MCP")
+                    ),
+                    Some(IconName::Cpu),
+                    active_tab == AgentBatchTab::Mcp,
+                    None,
+                    false,
+                    12.0,
+                    5.0,
+                    12.0,
+                    cx.listener(|this, _, _, cx| {
+                        this.runtime.agent_batch_tab = AgentBatchTab::Mcp;
+                        cx.notify();
+                    }),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        let active_shown_cnt = match active_tab {
+            AgentBatchTab::Skills => skill_tiles.len(),
+            AgentBatchTab::Mcp => mcp_tiles.len(),
+        };
+
+        let grid_content: AnyElement = match active_tab {
+            AgentBatchTab::Skills => {
+                if skill_tiles.is_empty() {
+                    div()
+                        .w_full()
+                        .py(ui_length(56.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(ui_length(12.5))
+                        .text_color(p.subtle_text.to_hsla())
+                        .child(if self.config.skills.is_empty() {
+                            loc.tr("暂未纳管任何 Skills", "No managed Skills yet")
+                        } else {
+                            loc.tr(
+                                "没有匹配当前筛选条件的 Skills",
+                                "No Skills match the active filter",
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    build_two_col_grid(skill_tiles).into_any_element()
+                }
+            }
+            AgentBatchTab::Mcp => {
+                if mcp_tiles.is_empty() {
+                    div()
+                        .w_full()
+                        .py(ui_length(56.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(ui_length(12.5))
+                        .text_color(p.subtle_text.to_hsla())
+                        .child(if self.config.mcp_servers.is_empty() {
+                            loc.tr("暂未纳管任何 MCP 服务", "No managed MCP servers yet")
+                        } else {
+                            loc.tr(
+                                "没有匹配当前筛选条件的 MCP 服务",
+                                "No MCP servers match the active filter",
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    build_two_col_grid(mcp_tiles).into_any_element()
+                }
+            }
+        };
 
         let modal_title = match loc {
-            UiLocale::ZhCn => format!("{} · 配置启停", agent.display_name()),
-            UiLocale::EnUs => format!("{} · Configure Assets", agent.display_name()),
+            UiLocale::ZhCn => format!("{} · 配置", agent.display_name()),
+            UiLocale::EnUs => format!("{} · Configure", agent.display_name()),
+        };
+        let modal_subtitle = match loc {
+            UiLocale::ZhCn => format!("{} · 点击卡片即时开关，修改自动落盘生效", agent.subtitle()),
+            UiLocale::EnUs => format!(
+                "{} · Click any card to toggle in-place immediately",
+                agent.subtitle()
+            ),
         };
 
-        modal_overlay(
-            p,
-            "modal-agent-batch",
-            modal_title,
-            body,
-            progress,
-            interactive,
-            scrim_corners,
-            cx.listener(|this, _, window, cx| {
-                this.close_modal(window, cx);
-            }),
-        )
-        .into_any_element()
+        let prog = progress.clamp(0.0, 1.0);
+        let scrim_c = p.scrim.alpha(p.scrim.a * prog);
+        let close_hover = p.theme_color(
+            Color::hex_alpha(0x09090b, 0.06),
+            Color::hex_alpha(0xffffff, 0.08),
+        );
+
+        apply_stateful_corners(div().id("modal-agent-batch-scrim"), scrim_corners)
+            .absolute()
+            .inset_0()
+            .p(ui_length(20.0))
+            .bg(scrim_c)
+            .when(interactive, |d| {
+                d.occlude().on_click(cx.listener(|this, _, window, cx| {
+                    this.close_modal(window, cx);
+                }))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("modal-agent-batch")
+                    .relative()
+                    .top(ui_length((1.0 - prog) * 12.0))
+                    .opacity(prog)
+                    .w(ui_length(860.0))
+                    .h(ui_length(620.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded(ui_length(14.0))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_strong.to_hsla())
+                    .shadow_xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when(interactive, |d| {
+                        d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                    })
+                    // 1. Header Bar
+                    .child(
+                        div()
+                            .w_full()
+                            .px(ui_length(22.0))
+                            .py(ui_length(15.0))
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(p.border_subtle.to_hsla())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(12.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ui_length(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(ui_length(8.0))
+                                            .child(status_dot(
+                                                if is_detected {
+                                                    p.success_bright
+                                                } else {
+                                                    p.subtle_text
+                                                },
+                                                None,
+                                                false,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(ui_length(16.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(p.text.to_hsla())
+                                                    .truncate()
+                                                    .child(modal_title),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_length(11.8))
+                                            .text_color(p.muted.to_hsla())
+                                            .truncate()
+                                            .child(modal_subtitle),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(10.0))
+                                    .when(supports_skills, |r| {
+                                        r.child(segmented_pill_group(
+                                            p,
+                                            "agent-batch-tab-group",
+                                            active_tab.index(),
+                                            false,
+                                            tab_pills,
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .id("modal-agent-batch-close-x")
+                                            .w(ui_length(28.0))
+                                            .h(ui_length(28.0))
+                                            .rounded(ui_length(7.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(close_hover))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_modal(window, cx);
+                                            }))
+                                            .child(svg_icon(IconName::X, 14.5, p.muted)),
+                                    ),
+                            ),
+                    )
+                    // 2. Sticky Filter & Batch Action Toolbar
+                    .child(
+                        div()
+                            .w_full()
+                            .px(ui_length(22.0))
+                            .py(ui_length(11.0))
+                            .flex_none()
+                            .bg(p.panel.alpha(0.55))
+                            .border_b_1()
+                            .border_color(p.border_subtle.to_hsla())
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(ui_length(220.0))
+                                    .max_w(ui_length(340.0))
+                                    .child(self.batch_search_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(8.0))
+                                    .child(segmented_pill_group(
+                                        p,
+                                        "agent-batch-status-group",
+                                        status_filter.index(),
+                                        false,
+                                        status_pills,
+                                    ))
+                                    .when(
+                                        active_tab == AgentBatchTab::Skills && total_skills > 0,
+                                        |r| {
+                                            r.child(button(
+                                                "batch-all-skills-on",
+                                                p,
+                                                loc.tr("全部启用", "Enable All"),
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Small,
+                                                Some(IconName::Check),
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.batch_toggle_all_skills_for_agent(
+                                                        agent, true, cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(button(
+                                                "batch-all-skills-off",
+                                                p,
+                                                loc.tr("全部停用", "Disable All"),
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Small,
+                                                None,
+                                                false,
+                                                enabled_skills_total == 0,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.batch_toggle_all_skills_for_agent(
+                                                        agent, false, cx,
+                                                    );
+                                                }),
+                                            ))
+                                        },
+                                    )
+                                    .when(
+                                        active_tab == AgentBatchTab::Mcp && total_mcps > 0,
+                                        |r| {
+                                            r.child(button(
+                                                "batch-all-mcps-on",
+                                                p,
+                                                loc.tr("全部启用", "Enable All"),
+                                                ButtonVariant::Outline,
+                                                ButtonSize::Small,
+                                                Some(IconName::Check),
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.batch_toggle_all_mcps_for_agent(
+                                                        agent, true, cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(button(
+                                                "batch-all-mcps-off",
+                                                p,
+                                                loc.tr("全部停用", "Disable All"),
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Small,
+                                                None,
+                                                false,
+                                                enabled_mcps_total == 0,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.batch_toggle_all_mcps_for_agent(
+                                                        agent, false, cx,
+                                                    );
+                                                }),
+                                            ))
+                                        },
+                                    ),
+                            ),
+                    )
+                    // 3. Scrollable 2-Column Asset Grid Canvas
+                    .child(
+                        div()
+                            .id("agent-batch-modal-scroll")
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(ui_length(22.0))
+                            .py(ui_length(16.0))
+                            .child(grid_content),
+                    )
+                    // 4. Footer Status & Snapshot Recovery Bar
+                    .child(
+                        div()
+                            .w_full()
+                            .px(ui_length(22.0))
+                            .py(ui_length(12.0))
+                            .flex_none()
+                            .border_t_1()
+                            .border_color(p.border_subtle.to_hsla())
+                            .bg(p.panel.alpha(0.45))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(ui_length(12.0))
+                            .child(
+                                div()
+                                    .text_size(ui_length(11.5))
+                                    .text_color(p.subtle_text.to_hsla())
+                                    .child(match (loc, supports_skills) {
+                                        (UiLocale::ZhCn, true) => format!(
+                                            "当前显示 {active_shown_cnt} 项 · 已生效 {enabled_skills_total}/{total_skills} Skills · {enabled_mcps_total}/{total_mcps} MCP"
+                                        ),
+                                        (UiLocale::ZhCn, false) => format!(
+                                            "当前显示 {active_shown_cnt} 项 · 已接入 {enabled_mcps_total}/{total_mcps} MCP（该客户端仅支持 MCP）"
+                                        ),
+                                        (UiLocale::EnUs, true) => format!(
+                                            "Showing {active_shown_cnt} · Active: {enabled_skills_total}/{total_skills} Skills · {enabled_mcps_total}/{total_mcps} MCP"
+                                        ),
+                                        (UiLocale::EnUs, false) => format!(
+                                            "Showing {active_shown_cnt} · Active: {enabled_mcps_total}/{total_mcps} MCP (MCP-only client)"
+                                        ),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(ui_length(8.0))
+                                    .when(has_backup, |r| {
+                                        r.child(button(
+                                            "batch-restore-latest-backup",
+                                            p,
+                                            loc.tr("恢复最近备份", "Restore Backup"),
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Small,
+                                            Some(IconName::History),
+                                            false,
+                                            false,
+                                            None,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.restore_agent_latest_backup(agent, cx);
+                                            }),
+                                        ))
+                                    })
+                                    .child(button(
+                                        "batch-modal-done-btn",
+                                        p,
+                                        loc.tr("完成", "Done"),
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Small,
+                                        Some(IconName::Check),
+                                        false,
+                                        false,
+                                        None,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.close_modal(window, cx);
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_skill_modal(
@@ -1280,7 +839,7 @@ impl PreenAppView {
             segmented_pill_item_sized(
                 p,
                 "skill-mode-git",
-                loc.tr("Git / GitHub", "Git / GitHub"),
+                "Git / GitHub",
                 Some(IconName::Globe),
                 mode == SkillModalMode::ImportGit,
                 None,
@@ -1524,7 +1083,10 @@ impl PreenAppView {
             .gap(ui_length(12.0))
             .child(form_field(
                 p,
-                loc.tr("用途简介（展示在技能列表第二行）", "Summary (shown on list row)"),
+                loc.tr(
+                    "用途简介（展示在技能列表第二行）",
+                    "Summary (shown on list row)",
+                ),
                 self.skill_desc_input.clone(),
             ))
             .child(form_field(
@@ -1607,12 +1169,45 @@ impl PreenAppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_prefs.locale;
+        let is_edit = editing_id.is_some();
+        let mode = if is_edit {
+            McpEditorMode::Form
+        } else {
+            self.runtime.mcp_editor_mode
+        };
         let transport = self.runtime.mcp_modal_transport;
         let transport_idx = match transport {
             McpTransport::Stdio => 0,
             McpTransport::Http => 1,
             McpTransport::Sse => 2,
         };
+
+        let mode_pills: Vec<AnyElement> = McpEditorMode::ALL
+            .into_iter()
+            .map(|m| {
+                segmented_pill_item_sized(
+                    p,
+                    ("mcp-editor-mode-pill", m.index()),
+                    m.label_localized(loc),
+                    Some(match m {
+                        McpEditorMode::Form => IconName::Sliders,
+                        McpEditorMode::PasteJson => IconName::Code,
+                    }),
+                    mode == m,
+                    None,
+                    true,
+                    10.0,
+                    5.0,
+                    12.2,
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime.mcp_editor_mode = m;
+                        this.runtime.modal_error = None;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+
         let transport_pills = [
             (McpTransport::Stdio, "Stdio", 0usize),
             (McpTransport::Http, "Streamable HTTP", 1usize),
@@ -1629,8 +1224,8 @@ impl PreenAppView {
                 None,
                 true,
                 10.0,
-                5.5,
-                12.5,
+                5.0,
+                12.2,
                 cx.listener(move |this, _, _, cx| {
                     this.runtime.mcp_modal_transport = tr_val;
                     this.runtime.modal_error = None;
@@ -1640,68 +1235,460 @@ impl PreenAppView {
         })
         .collect();
 
-        let is_edit = editing_id.is_some();
+        // Structured Key-Value Rows UI (Form Mode)
+        let kv_section_label = if transport == McpTransport::Stdio {
+            loc.tr(
+                "环境变量（逐行管理，支持 ${env:VAR} 引用）",
+                "Environment Variables (structured rows, supports ${env:VAR})",
+            )
+        } else {
+            loc.tr(
+                "HTTP 请求头（逐行管理，支持 ${env:VAR} 引用）",
+                "HTTP Headers (structured rows, supports ${env:VAR})",
+            )
+        };
+
+        let kv_list_els: Vec<AnyElement> = self
+            .runtime
+            .mcp_kv_rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let display_val = if row.secret {
+                    mask_display_value(&row.key, &row.value, false)
+                } else {
+                    row.value.clone()
+                };
+                let is_editing_row = self.runtime.mcp_kv_editing_index == Some(idx);
+
+                div()
+                    .w_full()
+                    .px(ui_length(9.0))
+                    .py(ui_length(6.0))
+                    .rounded(ui_length(7.0))
+                    .bg(if is_editing_row {
+                        p.selection
+                    } else {
+                        p.console_bg
+                    })
+                    .border_1()
+                    .border_color(if is_editing_row {
+                        p.accent.alpha(0.45).to_hsla()
+                    } else {
+                        p.border_subtle.to_hsla()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(ui_length(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(8.0))
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(ui_length(11.3))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text.to_hsla())
+                                    .child(row.key.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("monospace")
+                                    .text_size(ui_length(11.3))
+                                    .text_color(p.muted.to_hsla())
+                                    .truncate()
+                                    .child(display_val),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(4.0))
+                            .child(button(
+                                SharedString::from(format!("mcp-kv-secret-{idx}")),
+                                p,
+                                "",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Small,
+                                Some(if row.secret {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                }),
+                                false,
+                                false,
+                                Some(loc.tr("切换敏感掩码", "Toggle secret mask").into()),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(r) = this.runtime.mcp_kv_rows.get_mut(idx) {
+                                        r.secret = !r.secret;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("mcp-kv-edit-{idx}")),
+                                p,
+                                "",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Small,
+                                Some(IconName::Edit),
+                                false,
+                                false,
+                                Some(loc.tr("编辑此行", "Edit row").into()),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.begin_edit_mcp_kv_row(idx, cx);
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("mcp-kv-del-{idx}")),
+                                p,
+                                "",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Small,
+                                Some(IconName::Trash),
+                                false,
+                                false,
+                                Some(loc.tr("删除此行", "Delete row").into()),
+                                cx.listener(move |this, _, _, cx| {
+                                    if idx < this.runtime.mcp_kv_rows.len() {
+                                        this.runtime.mcp_kv_rows.remove(idx);
+                                        if this.runtime.mcp_kv_editing_index == Some(idx) {
+                                            this.runtime.mcp_kv_editing_index = None;
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        // Live preview for Paste JSON mode
+        let json_raw = self.mcp_json_input.read(cx).text();
+        let json_preview = if mode == McpEditorMode::PasteJson && !json_raw.trim().is_empty() {
+            Some(parse_mcp_json_snippet(&json_raw))
+        } else {
+            None
+        };
+
+        let enable_all_detected = self.runtime.mcp_enable_all_detected;
+        let draft_probing = self.runtime.mcp_draft_probing;
+        let draft_probe = self.runtime.mcp_draft_probe.as_ref();
+
         let body = div()
+            .id("mcp-editor-modal-scroll")
             .w_full()
+            .max_h(ui_length(520.0))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(ui_length(12.0))
-            .child(form_field(
-                p,
-                loc.tr(
-                    "服务标识名称（写入各客户端 mcpServers 的键名）",
-                    "Server ID (key written into client MCP configs)",
-                ),
-                self.mcp_id_input.clone(),
-            ))
-            .child(form_field(
-                p,
-                loc.tr("传输协议", "Transport Protocol"),
-                segmented_pill_group(
+            .when(!is_edit, |col| {
+                col.child(segmented_pill_group(
                     p,
-                    "mcp-modal-transport-group",
-                    transport_idx,
+                    "mcp-editor-mode-group",
+                    mode.index(),
                     true,
-                    transport_pills,
-                ),
-            ))
-            .when(transport == McpTransport::Stdio, |col| {
-                col.child(form_field(
-                    p,
-                    loc.tr("启动命令（如 npx、uvx 或二进制路径）", "Command (e.g. npx, uvx, or binary path)"),
-                    self.mcp_command_input.clone(),
-                ))
-                .child(form_field(
-                    p,
-                    loc.tr(
-                        "启动参数（以空格分隔，如 -y @modelcontextprotocol/server-filesystem /path）",
-                        "Arguments (space-separated)",
-                    ),
-                    self.mcp_args_input.clone(),
-                ))
-                .child(form_field(
-                    p,
-                    loc.tr(
-                        "环境变量（可选，多对以分号分隔，如 KEY=VAL; API_TOKEN=${env:MY_TOKEN}）",
-                        "Environment variables (optional, semicolon-separated KEY=VAL)",
-                    ),
-                    self.mcp_secret_kv_input.clone(),
+                    mode_pills,
                 ))
             })
-            .when(transport != McpTransport::Stdio, |col| {
+            .when(mode == McpEditorMode::Form, |col| {
                 col.child(form_field(
                     p,
-                    loc.tr("服务端点 URL（如 http://127.0.0.1:8787/mcp）", "Endpoint URL (e.g. http://127.0.0.1:8787/mcp)"),
-                    self.mcp_url_input.clone(),
+                    loc.tr(
+                        "服务标识名称（写入各客户端配置的键名）",
+                        "Server ID (key written into client MCP configs)",
+                    ),
+                    self.mcp_id_input.clone(),
                 ))
                 .child(form_field(
                     p,
-                    loc.tr(
-                        "认证或自定义请求头（可选，如 Authorization=Bearer ${env:WALDO_TOKEN}）",
-                        "Headers (optional, e.g. Authorization=Bearer ${env:WALDO_TOKEN})",
+                    loc.tr("传输协议", "Transport Protocol"),
+                    segmented_pill_group(
+                        p,
+                        "mcp-modal-transport-group",
+                        transport_idx,
+                        true,
+                        transport_pills,
                     ),
-                    self.mcp_secret_kv_input.clone(),
                 ))
+                .when(transport == McpTransport::Stdio, |sub| {
+                    sub.child(form_field(
+                        p,
+                        loc.tr(
+                            "启动命令（如 npx、uvx 或二进制路径）",
+                            "Command (e.g. npx, uvx, or binary path)",
+                        ),
+                        self.mcp_command_input.clone(),
+                    ))
+                    .child(form_field(
+                        p,
+                        loc.tr(
+                            "启动参数（以空格分隔，如 -y @modelcontextprotocol/server-filesystem /path）",
+                            "Arguments (space-separated)",
+                        ),
+                        self.mcp_args_input.clone(),
+                    ))
+                })
+                .when(transport != McpTransport::Stdio, |sub| {
+                    sub.child(form_field(
+                        p,
+                        loc.tr(
+                            "服务端点 URL（如 http://127.0.0.1:8787/mcp）",
+                            "Endpoint URL (e.g. http://127.0.0.1:8787/mcp)",
+                        ),
+                        self.mcp_url_input.clone(),
+                    ))
+                })
+                // Structured KV Editor
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(ui_length(6.0))
+                        .child(
+                            div()
+                                .text_size(ui_length(12.0))
+                                .text_color(p.muted.to_hsla())
+                                .child(kv_section_label),
+                        )
+                        .when(!kv_list_els.is_empty(), |kv| {
+                            kv.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ui_length(4.0))
+                                    .children(kv_list_els),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(ui_length(6.0))
+                                .child(
+                                    div()
+                                        .w(ui_length(150.0))
+                                        .flex_none()
+                                        .child(self.mcp_kv_key_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(self.mcp_kv_val_input.clone()),
+                                )
+                                .child(button(
+                                    "mcp-kv-add-row-btn",
+                                    p,
+                                    if self.runtime.mcp_kv_editing_index.is_some() {
+                                        loc.tr("更新", "Update")
+                                    } else {
+                                        loc.tr("+ 添加", "+ Add")
+                                    },
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Normal,
+                                    None,
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.commit_mcp_kv_row(cx);
+                                    }),
+                                )),
+                        ),
+                )
+                // Live Draft Handshake Probe result inside modal
+                .when_some(draft_probe, |col, rep| {
+                    let ok = rep.ok;
+                    let text = if ok {
+                        match loc {
+                            UiLocale::ZhCn => format!(
+                                "测试通过 · {} ms · {} 个工具（~{} Tokens）",
+                                rep.latency_ms,
+                                rep.tools.len(),
+                                rep.estimated_tokens
+                            ),
+                            UiLocale::EnUs => format!(
+                                "Connected · {} ms · {} tools (~{} tokens)",
+                                rep.latency_ms,
+                                rep.tools.len(),
+                                rep.estimated_tokens
+                            ),
+                        }
+                    } else {
+                        format!(
+                            "{}: {}",
+                            loc.tr("测试失败", "Probe failed"),
+                            rep.error.as_deref().unwrap_or("Handshake failed")
+                        )
+                    };
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(ui_length(10.0))
+                            .py(ui_length(7.0))
+                            .rounded(ui_length(8.0))
+                            .bg(if ok {
+                                p.success_bright.alpha(0.10)
+                            } else {
+                                p.danger.alpha(0.10)
+                            })
+                            .border_1()
+                            .border_color(if ok {
+                                p.success_bright.alpha(0.30).to_hsla()
+                            } else {
+                                p.danger.alpha(0.30).to_hsla()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(6.0))
+                            .child(status_dot(
+                                if ok { p.success_bright } else { p.danger },
+                                None,
+                                false,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(ui_length(11.6))
+                                    .text_color(if ok {
+                                        p.text.to_hsla()
+                                    } else {
+                                        p.danger.to_hsla()
+                                    })
+                                    .child(text),
+                            ),
+                    )
+                })
+            })
+            .when(mode == McpEditorMode::PasteJson, |col| {
+                let mut inner = col.child(form_field(
+                    p,
+                    loc.tr(
+                        "粘贴 MCP JSON 片段（支持 { \"mcpServers\": { ... } }、VS Code servers 或单服务对象）",
+                        "Paste MCP JSON snippet ({ \"mcpServers\": { ... } }, VS Code servers, or single server object)",
+                    ),
+                    self.mcp_json_input.clone(),
+                ));
+                if let Some(res) = json_preview {
+                    match res {
+                        Ok(parsed_map) => {
+                            let preview_rows: Vec<AnyElement> = parsed_map
+                                .iter()
+                                .map(|(id, entry)| {
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(ui_length(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(ui_length(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text.to_hsla())
+                                                .child(id.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(ui_length(11.0))
+                                                .text_color(p.muted.to_hsla())
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    entry.transport.as_str(),
+                                                    entry.endpoint_summary()
+                                                )),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect();
+                            inner = inner.child(
+                                div()
+                                    .w_full()
+                                    .p(ui_length(10.0))
+                                    .rounded(ui_length(9.0))
+                                    .bg(p.console_bg)
+                                    .border_1()
+                                    .border_color(p.success_bright.alpha(0.32).to_hsla())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ui_length(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(ui_length(6.0))
+                                            .child(status_dot(p.success_bright, None, false))
+                                            .child(
+                                                div()
+                                                    .text_size(ui_length(11.8))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text.to_hsla())
+                                                    .child(match loc {
+                                                        UiLocale::ZhCn => format!(
+                                                            "已识别 {} 项 MCP 服务，点击下方按钮立即导入",
+                                                            preview_rows.len()
+                                                        ),
+                                                        UiLocale::EnUs => format!(
+                                                            "Parsed {} MCP server(s) — ready to import",
+                                                            preview_rows.len()
+                                                        ),
+                                                    }),
+                                            ),
+                                    )
+                                    .children(preview_rows),
+                            );
+                        }
+                        Err(err) => {
+                            inner = inner.child(
+                                div()
+                                    .text_size(ui_length(11.6))
+                                    .text_color(p.warning.to_hsla())
+                                    .child(format!("{err}")),
+                            );
+                        }
+                    }
+                }
+                inner
+            })
+            .when(!is_edit, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .pt(ui_length(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(toggle_chip(
+                            p,
+                            "mcp-enable-all-detected-chip",
+                            loc.tr(
+                                "添加后立即在全部已检出客户端启用",
+                                "Enable immediately on all detected clients",
+                            ),
+                            enable_all_detected,
+                            cx.listener(|this, _, _, cx| {
+                                this.runtime.mcp_enable_all_detected =
+                                    !this.runtime.mcp_enable_all_detected;
+                                cx.notify();
+                            }),
+                        )),
+                )
             })
             .when_some(self.runtime.modal_error.clone(), |col, err| {
                 col.child(
@@ -1711,45 +1698,79 @@ impl PreenAppView {
                         .child(err),
                 )
             })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
             .child(
                 div()
                     .w_full()
-                    .pt(ui_length(4.0))
+                    .pt(ui_length(2.0))
                     .flex()
-                    .justify_end()
+                    .items_center()
+                    .justify_between()
                     .gap(ui_length(8.0))
-                    .child(button(
-                        "mcp-modal-cancel",
-                        p,
-                        loc.tr("取消", "Cancel"),
-                        ButtonVariant::Outline,
-                        ButtonSize::Normal,
-                        None,
-                        false,
-                        false,
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.close_modal(window, cx);
-                        }),
-                    ))
-                    .child(button(
-                        "mcp-modal-save",
-                        p,
-                        if is_edit {
-                            loc.tr("保存修改", "Save Changes")
-                        } else {
-                            loc.tr("添加服务", "Add Server")
-                        },
-                        ButtonVariant::Primary,
-                        ButtonSize::Normal,
-                        None,
-                        false,
-                        false,
-                        None,
-                        cx.listener(|this, _, window, cx| {
-                            this.submit_mcp_modal(window, cx);
-                        }),
-                    )),
+                    .child(if mode == McpEditorMode::Form {
+                        button_with_spinner(
+                            "mcp-modal-probe-draft",
+                            p,
+                            if draft_probing {
+                                loc.tr("测试中…", "Testing…")
+                            } else {
+                                loc.tr("测试握手", "Test Handshake")
+                            },
+                            ButtonVariant::Outline,
+                            ButtonSize::Small,
+                            Some(IconName::Pulse),
+                            draft_probing,
+                            false,
+                            draft_probing,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_mcp_draft_probe(cx);
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(8.0))
+                            .child(button(
+                                "mcp-modal-cancel",
+                                p,
+                                loc.tr("取消", "Cancel"),
+                                ButtonVariant::Outline,
+                                ButtonSize::Normal,
+                                None,
+                                false,
+                                false,
+                                None,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                }),
+                            ))
+                            .child(button(
+                                "mcp-modal-save",
+                                p,
+                                if is_edit {
+                                    loc.tr("保存修改", "Save Changes")
+                                } else if mode == McpEditorMode::PasteJson {
+                                    loc.tr("解析并导入", "Import JSON")
+                                } else {
+                                    loc.tr("添加服务", "Add Server")
+                                },
+                                ButtonVariant::Primary,
+                                ButtonSize::Normal,
+                                None,
+                                false,
+                                false,
+                                None,
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_mcp_modal(window, cx);
+                                }),
+                            )),
+                    ),
             );
 
         modal_overlay(
@@ -1791,8 +1812,8 @@ impl PreenAppView {
             "alert-delete-skill",
             title,
             loc.tr(
-                "将先从所有已启用的客户端 skills/ 目录中卸载该技能链接，并从 Preen 统一仓库中移除。",
-                "Unmounts the skill from all enabled client skills/ directories and removes it from Preen's store.",
+                "将先从所有已启用的客户端 skills/ 与通用目录中卸载该技能链接，并从 Preen 统一仓库中移除。",
+                "Unmounts the skill from all enabled client and universal directories and removes it from Preen's store.",
             ),
             loc.tr("取消", "Cancel"),
             loc.tr("确认移除", "Remove"),
@@ -1848,9 +1869,1180 @@ impl PreenAppView {
         )
         .into_any_element()
     }
+
+    fn render_provider_editor_modal(
+        &self,
+        p: &ThemePalette,
+        editing_id: Option<&str>,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let is_edit = editing_id.is_some();
+        let win_kind = self.runtime.provider_draft_window;
+
+        let win_pills: Vec<AnyElement> = QuotaWindowKind::ALL
+            .into_iter()
+            .map(|wk| {
+                centered_segmented_pill_item(
+                    p,
+                    ("prov-modal-win-pill", wk.index()),
+                    wk.label_localized(loc),
+                    win_kind == wk,
+                    8.0,
+                    5.0,
+                    12.0,
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime.provider_draft_window = wk;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+
+        let cli_candidates = [
+            ManagedAgentId::Codex,
+            ManagedAgentId::ClaudeCode,
+            ManagedAgentId::GeminiCli,
+            ManagedAgentId::Antigravity,
+            ManagedAgentId::OpenCode,
+            ManagedAgentId::Omp,
+            ManagedAgentId::Pi,
+            ManagedAgentId::QwenCode,
+            ManagedAgentId::KiroCli,
+            ManagedAgentId::Goose,
+        ];
+        let mut agent_chips: Vec<AnyElement> = Vec::new();
+        for ag in cli_candidates {
+            let active = self.runtime.provider_draft_agents.contains(&ag);
+            agent_chips.push(
+                toggle_chip(
+                    p,
+                    SharedString::from(format!("prov-draft-agent-{}", ag.as_str())),
+                    ag.display_name(),
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.runtime.provider_draft_agents.contains(&ag) {
+                            this.runtime.provider_draft_agents.remove(&ag);
+                        } else {
+                            this.runtime.provider_draft_agents.insert(ag);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(12.0))
+            .child(if let Some(eid) = editing_id {
+                form_field(
+                    p,
+                    loc.tr("供应商标识（只读）", "Provider ID (read-only)"),
+                    div()
+                        .w_full()
+                        .px(ui_length(11.0))
+                        .py(ui_length(7.5))
+                        .rounded(ui_length(8.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border_subtle.to_hsla())
+                        .font_family("monospace")
+                        .text_size(ui_length(12.5))
+                        .text_color(p.muted.to_hsla())
+                        .child(eid.to_string()),
+                )
+            } else {
+                form_field(
+                    p,
+                    loc.tr(
+                        "供应商标识（英文、数字与连字符，如 my-provider）",
+                        "Provider ID (slug, e.g. my-provider)",
+                    ),
+                    self.provider_id_input.clone(),
+                )
+            })
+            .child(form_field(
+                p,
+                loc.tr("显示名称", "Display Name"),
+                self.provider_name_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr("额度重置窗口类型", "Quota Window Type"),
+                segmented_pill_group(p, "prov-modal-win-group", win_kind.index(), true, win_pills),
+            ))
+            .when(win_kind == QuotaWindowKind::Rolling, |col| {
+                col.child(form_field(
+                    p,
+                    loc.tr(
+                        "滚动窗口小时数（如 5 或 24）",
+                        "Rolling Window Hours (e.g. 5 or 24)",
+                    ),
+                    self.provider_hours_input.clone(),
+                ))
+            })
+            .child(form_field(
+                p,
+                loc.tr("绑定可调用的本机 CLI 客户端", "Bound CLI Agents"),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui_length(6.0))
+                    .children(agent_chips),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "本地额度探针命令（可选）",
+                    "Local Quota Probe Command (optional)",
+                ),
+                self.provider_probe_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr("备注说明（可选）", "Notes (optional)"),
+                self.provider_notes_input.clone(),
+            ))
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "prov-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "prov-modal-save",
+                        p,
+                        if is_edit {
+                            loc.tr("保存修改", "Save Changes")
+                        } else {
+                            loc.tr("创建供应商", "Create Provider")
+                        },
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_provider_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-provider-editor",
+            if is_edit {
+                loc.tr("编辑供应商", "Edit Provider")
+            } else {
+                loc.tr("新增 AI 供应商", "Add AI Provider")
+            },
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_model_editor_modal(
+        &self,
+        p: &ThemePalette,
+        provider_id: &str,
+        editing_model_id: Option<&str>,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let is_edit = editing_model_id.is_some();
+
+        let cli_candidates = [
+            ManagedAgentId::Codex,
+            ManagedAgentId::ClaudeCode,
+            ManagedAgentId::GeminiCli,
+            ManagedAgentId::Antigravity,
+            ManagedAgentId::OpenCode,
+            ManagedAgentId::Omp,
+            ManagedAgentId::Pi,
+            ManagedAgentId::QwenCode,
+            ManagedAgentId::KiroCli,
+            ManagedAgentId::Goose,
+        ];
+        let mut agent_chips: Vec<AnyElement> = Vec::new();
+        for ag in cli_candidates {
+            let active = self.runtime.model_draft_agents.contains(&ag);
+            agent_chips.push(
+                toggle_chip(
+                    p,
+                    SharedString::from(format!("model-draft-agent-{}", ag.as_str())),
+                    ag.display_name(),
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.runtime.model_draft_agents.contains(&ag) {
+                            this.runtime.model_draft_agents.remove(&ag);
+                        } else {
+                            this.runtime.model_draft_agents.insert(ag);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(12.0))
+            .child(
+                div()
+                    .text_size(ui_length(12.0))
+                    .text_color(p.muted.to_hsla())
+                    .child(match loc {
+                        UiLocale::ZhCn => format!("所属供应商：`{provider_id}`"),
+                        UiLocale::EnUs => format!("Parent Provider: `{provider_id}`"),
+                    }),
+            )
+            .child(if let Some(mid) = editing_model_id {
+                form_field(
+                    p,
+                    loc.tr("模型标识（只读）", "Model ID (read-only)"),
+                    div()
+                        .w_full()
+                        .px(ui_length(11.0))
+                        .py(ui_length(7.5))
+                        .rounded(ui_length(8.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border_subtle.to_hsla())
+                        .font_family("monospace")
+                        .text_size(ui_length(12.5))
+                        .text_color(p.muted.to_hsla())
+                        .child(mid.to_string()),
+                )
+            } else {
+                form_field(
+                    p,
+                    loc.tr(
+                        "模型标识 ID（支持 `/` 或 `:`，如 vendor/model-name）",
+                        "Model ID (supports `/` or `:`, e.g. vendor/model-name)",
+                    ),
+                    self.model_id_input.clone(),
+                )
+            })
+            .child(form_field(
+                p,
+                loc.tr("展示名称（可选）", "Display Name (optional)"),
+                self.model_name_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "适用角色标签（逗号分隔，如 fast, design, code, review）",
+                    "Role Tags (comma-separated, e.g. fast, design, code, review)",
+                ),
+                self.model_roles_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "基准权重（1–100，默认 80）",
+                    "Base Priority (1–100, default 80)",
+                ),
+                self.model_priority_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr("偏好调用客户端（可选）", "Preferred CLI Agents (optional)"),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui_length(6.0))
+                    .children(agent_chips),
+            ))
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "model-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "model-modal-save",
+                        p,
+                        if is_edit {
+                            loc.tr("保存修改", "Save Changes")
+                        } else {
+                            loc.tr("添加模型", "Add Model")
+                        },
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_model_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-model-editor",
+            if is_edit {
+                loc.tr("编辑模型配置", "Edit Model")
+            } else {
+                loc.tr("添加关联模型", "Add Bound Model")
+            },
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_workflow_editor_modal(
+        &self,
+        p: &ThemePalette,
+        editing_id: Option<&str>,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let is_edit = editing_id.is_some();
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(12.0))
+            .child(if let Some(wid) = editing_id {
+                form_field(
+                    p,
+                    loc.tr("工作流标识（只读）", "Workflow ID (read-only)"),
+                    div()
+                        .w_full()
+                        .px(ui_length(11.0))
+                        .py(ui_length(7.5))
+                        .rounded(ui_length(8.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border_subtle.to_hsla())
+                        .font_family("monospace")
+                        .text_size(ui_length(12.5))
+                        .text_color(p.muted.to_hsla())
+                        .child(wid.to_string()),
+                )
+            } else {
+                form_field(
+                    p,
+                    loc.tr(
+                        "工作流标识（对应客户端触发命令 `/flow-<id>`）",
+                        "Workflow ID (maps to `/flow-<id>` trigger)",
+                    ),
+                    self.workflow_id_input.clone(),
+                )
+            })
+            .child(form_field(
+                p,
+                loc.tr("工作流名称", "Workflow Name"),
+                self.workflow_name_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr("场景与目标说明", "Description"),
+                self.workflow_desc_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr("标签（逗号分隔，可选）", "Tags (comma-separated, optional)"),
+                self.workflow_tags_input.clone(),
+            ))
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "wf-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "wf-modal-save",
+                        p,
+                        if is_edit {
+                            loc.tr("保存修改", "Save Changes")
+                        } else {
+                            loc.tr("创建工作流", "Create Workflow")
+                        },
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_workflow_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-workflow-editor",
+            if is_edit {
+                loc.tr("编辑工作流信息", "Edit Workflow")
+            } else {
+                loc.tr("新建阶段工作流", "New Stage Workflow")
+            },
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_workflow_stage_editor_modal(
+        &self,
+        p: &ThemePalette,
+        workflow_id: &str,
+        editing_index: Option<usize>,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let is_edit = editing_index.is_some();
+        let st_kind = self.runtime.stage_draft_kind;
+
+        let kind_pills: Vec<AnyElement> = WorkflowStageKind::ALL
+            .into_iter()
+            .map(|k| {
+                centered_segmented_pill_item(
+                    p,
+                    ("stage-modal-kind-pill", k.index()),
+                    k.label_localized(loc),
+                    st_kind == k,
+                    6.0,
+                    4.5,
+                    11.8,
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime.stage_draft_kind = k;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+
+        let pinned_agent = self.runtime.stage_draft_pinned_agent;
+        let mut pin_chips: Vec<AnyElement> = vec![
+            toggle_chip(
+                p,
+                "stage-pin-none",
+                loc.tr("按角色动态选路", "Dynamic Role"),
+                pinned_agent.is_none(),
+                cx.listener(|this, _, _, cx| {
+                    this.runtime.stage_draft_pinned_agent = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        ];
+        for ag in [
+            ManagedAgentId::Codex,
+            ManagedAgentId::ClaudeCode,
+            ManagedAgentId::GeminiCli,
+            ManagedAgentId::Antigravity,
+            ManagedAgentId::OpenCode,
+            ManagedAgentId::Omp,
+        ] {
+            pin_chips.push(
+                toggle_chip(
+                    p,
+                    SharedString::from(format!("stage-pin-{}", ag.as_str())),
+                    ag.display_name(),
+                    pinned_agent == Some(ag),
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime.stage_draft_pinned_agent = Some(ag);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(10.0))
+            .child(
+                div()
+                    .text_size(ui_length(11.8))
+                    .text_color(p.muted.to_hsla())
+                    .child(match loc {
+                        UiLocale::ZhCn => format!("所属工作流：`{workflow_id}`"),
+                        UiLocale::EnUs => format!("Workflow: `{workflow_id}`"),
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(ui_length(10.0))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr("阶段 ID（如 step-1）", "Stage ID"),
+                        self.stage_id_input.clone(),
+                    )))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr("阶段标题", "Stage Title"),
+                        self.stage_title_input.clone(),
+                    ))),
+            )
+            .child(form_field(
+                p,
+                loc.tr("阶段节点类型", "Stage Type"),
+                segmented_pill_group(
+                    p,
+                    "stage-modal-kind-group",
+                    st_kind.index(),
+                    true,
+                    kind_pills,
+                ),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(ui_length(10.0))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr("语义路由角色（可选）", "Routing Role (optional)"),
+                        self.stage_role_input.clone(),
+                    )))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr("固定模型 ID（可选）", "Pinned Model (optional)"),
+                        self.stage_pinned_model_input.clone(),
+                    ))),
+            )
+            .child(form_field(
+                p,
+                loc.tr("执行客户端策略", "Target Agent Policy"),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui_length(6.0))
+                    .children(pin_chips),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "执行指令（支持 {{task}} 与 {{slug}}）",
+                    "Instruction (supports {{task}} & {{slug}})",
+                ),
+                self.stage_instruction_input.clone(),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(ui_length(10.0))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr(
+                            "前置产物路径（逗号分隔，可选）",
+                            "Required Inputs (optional)",
+                        ),
+                        self.stage_inputs_input.clone(),
+                    )))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr(
+                            "期望输出产物路径（逗号分隔，可选）",
+                            "Expected Outputs (optional)",
+                        ),
+                        self.stage_outputs_input.clone(),
+                    ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(ui_length(10.0))
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        p,
+                        loc.tr(
+                            "验证门禁命令（如 cargo test，可选）",
+                            "Verify Command (optional)",
+                        ),
+                        self.stage_check_cmd_input.clone(),
+                    )))
+                    .child(div().w(ui_length(150.0)).flex_none().child(form_field(
+                        p,
+                        loc.tr("失败回跳阶段 ID", "On-Fail Goto ID"),
+                        self.stage_fail_goto_input.clone(),
+                    )))
+                    .child(div().w(ui_length(74.0)).flex_none().child(form_field(
+                        p,
+                        loc.tr("重试上限", "Max Retries"),
+                        self.stage_retries_input.clone(),
+                    ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui_length(8.0))
+                    .child(toggle_chip(
+                        p,
+                        "stage-draft-approval-chip",
+                        loc.tr("需人工审批确认后放行", "Require Human Approval Gate"),
+                        self.runtime.stage_draft_require_approval,
+                        cx.listener(|this, _, _, cx| {
+                            this.runtime.stage_draft_require_approval =
+                                !this.runtime.stage_draft_require_approval;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toggle_chip(
+                        p,
+                        "stage-draft-worktree-chip",
+                        loc.tr("启用 Git Worktree 隔离", "Git Worktree Isolation"),
+                        self.runtime.stage_draft_worktree,
+                        cx.listener(|this, _, _, cx| {
+                            this.runtime.stage_draft_worktree = !this.runtime.stage_draft_worktree;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "stage-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "stage-modal-save",
+                        p,
+                        if is_edit {
+                            loc.tr("保存阶段", "Save Stage")
+                        } else {
+                            loc.tr("添加阶段", "Add Stage")
+                        },
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_workflow_stage_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-workflow-stage-editor",
+            if is_edit {
+                loc.tr("编辑工作流阶段", "Edit Workflow Stage")
+            } else {
+                loc.tr("添加工作流阶段", "Add Workflow Stage")
+            },
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_routing_role_editor_modal(
+        &self,
+        p: &ThemePalette,
+        editing_role: Option<&str>,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let is_edit = editing_role.is_some();
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(12.0))
+            .child(if let Some(rid) = editing_role {
+                form_field(
+                    p,
+                    loc.tr("角色标识（只读）", "Role ID (read-only)"),
+                    div()
+                        .w_full()
+                        .px(ui_length(11.0))
+                        .py(ui_length(7.5))
+                        .rounded(ui_length(8.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border_subtle.to_hsla())
+                        .font_family("monospace")
+                        .text_size(ui_length(12.5))
+                        .text_color(p.muted.to_hsla())
+                        .child(rid.to_string()),
+                )
+            } else {
+                form_field(
+                    p,
+                    loc.tr(
+                        "角色标识（如 fast, design, code, review）",
+                        "Role ID (e.g. fast, design, code, review)",
+                    ),
+                    self.role_id_input.clone(),
+                )
+            })
+            .child(form_field(
+                p,
+                loc.tr("角色职责描述", "Role Description"),
+                self.role_desc_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "意图匹配关键词（逗号分隔，可选）",
+                    "Intent Keywords (comma-separated, optional)",
+                ),
+                self.role_intents_input.clone(),
+            ))
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "role-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "role-modal-save",
+                        p,
+                        if is_edit {
+                            loc.tr("保存修改", "Save Changes")
+                        } else {
+                            loc.tr("创建角色", "Create Role")
+                        },
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_routing_role_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-routing-role-editor",
+            if is_edit {
+                loc.tr("编辑路由角色", "Edit Routing Role")
+            } else {
+                loc.tr("新增语义路由角色", "Add Routing Role")
+            },
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_role_candidate_editor_modal(
+        &self,
+        p: &ThemePalette,
+        role_id: &str,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let selected_agent = self.runtime.candidate_draft_agent;
+
+        let mut agent_chips: Vec<AnyElement> = Vec::new();
+        for ag in [
+            ManagedAgentId::Codex,
+            ManagedAgentId::ClaudeCode,
+            ManagedAgentId::GeminiCli,
+            ManagedAgentId::Antigravity,
+            ManagedAgentId::OpenCode,
+            ManagedAgentId::Omp,
+            ManagedAgentId::Pi,
+            ManagedAgentId::QwenCode,
+            ManagedAgentId::KiroCli,
+            ManagedAgentId::Goose,
+        ] {
+            agent_chips.push(
+                toggle_chip(
+                    p,
+                    SharedString::from(format!("cand-draft-agent-{}", ag.as_str())),
+                    ag.display_name(),
+                    selected_agent == ag,
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime.candidate_draft_agent = ag;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(12.0))
+            .child(
+                div()
+                    .text_size(ui_length(12.0))
+                    .text_color(p.muted.to_hsla())
+                    .child(match loc {
+                        UiLocale::ZhCn => format!("目标角色：`{role_id}`"),
+                        UiLocale::EnUs => format!("Target Role: `{role_id}`"),
+                    }),
+            )
+            .child(form_field(
+                p,
+                loc.tr("调用客户端", "Target CLI Agent"),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui_length(6.0))
+                    .children(agent_chips),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "指定模型 ID（可选，留空使用客户端默认模型）",
+                    "Model ID (optional)",
+                ),
+                self.cand_model_input.clone(),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "关联供应商 ID（可选，绑定后联动该供应商额度与冷却避让）",
+                    "Provider ID (optional, links quota & cooldown status)",
+                ),
+                self.cand_provider_input.clone(),
+            ))
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "cand-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "cand-modal-save",
+                        p,
+                        loc.tr("添加候选规则", "Add Candidate"),
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_role_candidate_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-role-candidate-editor",
+            loc.tr("添加角色候选规则", "Add Role Candidate Rule"),
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_confirm_delete_provider(
+        &self,
+        p: &ThemePalette,
+        provider_id: &str,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let pid = provider_id.to_owned();
+        let title = match loc {
+            UiLocale::ZhCn => format!("移除供应商 `{provider_id}`？"),
+            UiLocale::EnUs => format!("Remove Provider `{provider_id}`?"),
+        };
+        alert_dialog_overlay(
+            p,
+            "alert-delete-provider",
+            title,
+            loc.tr(
+                "将移除该供应商及挂载在其名下的所有关联模型配置。",
+                "Removes this provider and all models bound to it.",
+            ),
+            loc.tr("取消", "Cancel"),
+            loc.tr("确认移除", "Remove"),
+            true,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+            cx.listener(move |this, _, window, cx| {
+                this.confirm_remove_provider(&pid, window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_confirm_delete_workflow(
+        &self,
+        p: &ThemePalette,
+        workflow_id: &str,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let wid = workflow_id.to_owned();
+        let title = match loc {
+            UiLocale::ZhCn => format!("移除工作流 `{workflow_id}`？"),
+            UiLocale::EnUs => format!("Remove Workflow `{workflow_id}`?"),
+        };
+        alert_dialog_overlay(
+            p,
+            "alert-delete-workflow",
+            title,
+            loc.tr(
+                "将先从所有已挂载客户端卸载 `/flow-` 触发入口，并移除该工作流配置。",
+                "Unmounts compiled triggers from all clients and deletes this workflow.",
+            ),
+            loc.tr("取消", "Cancel"),
+            loc.tr("确认移除", "Remove"),
+            true,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+            cx.listener(move |this, _, window, cx| {
+                this.confirm_remove_workflow(&wid, window, cx);
+            }),
+        )
+        .into_any_element()
+    }
 }
 
-fn form_field(p: &ThemePalette, label: &'static str, control: impl IntoElement) -> gpui::Div {
+pub(super) fn form_field(
+    p: &ThemePalette,
+    label: &'static str,
+    control: impl IntoElement,
+) -> gpui::Div {
     div()
         .w_full()
         .flex()

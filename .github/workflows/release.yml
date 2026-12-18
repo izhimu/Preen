@@ -104,9 +104,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Update Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-isysroot $(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
       - name: Build disk image and headless archive
         run: |
-          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --sdk macosx --show-sdk-path)"
           chmod +x packaging/macos/*.sh
           ./packaging/macos/bundle-macos.sh "$RELEASE_TAG"
           ./packaging/macos/package-macos-headless.sh "$RELEASE_TAG"
@@ -116,8 +119,16 @@ jobs:
           trap 'echo "::error::DMG validation failed at line $LINENO ($BASH_COMMAND)"' ERR
           dmg="target/dist/preen-${RELEASE_TAG#v}-macos-$RELEASE_ARCH.dmg"
           volume="$RUNNER_TEMP/preen-volume"
-          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"
-          trap 'hdiutil detach "$volume"' EXIT
+          attach_ok=0
+          for attempt in 1 2 3; do
+            if hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$dmg"; then
+              attach_ok=1
+              break
+            fi
+            sleep $((attempt * 2))
+          done
+          test "$attach_ok" -eq 1
+          trap 'hdiutil detach "$volume" || hdiutil detach -force "$volume" || true' EXIT
           app="$volume/Preen.app"
           codesign --verify --strict "$app"
           test "$("$app/Contents/MacOS/preen" --version)" = "Preen ${RELEASE_TAG#v}"
@@ -143,12 +154,15 @@ jobs:
           persist-credentials: false
       - name: Build Windows installers and portable ZIPs
         run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 4.0.6
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PATH = "$env:RUNNER_TEMP/wix;$env:PATH"
           wix extension add --global WixToolset.Bal.wixext/4.0.6
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw "Windows SDK fxc.exe not found" }
           $env:GPUI_FXC_PATH = $fxc.FullName
           ./packaging/windows/package-windows.ps1 -Tag $env:RELEASE_TAG
           ./packaging/windows/package-windows.ps1 -Tag $env:RELEASE_TAG -Headless

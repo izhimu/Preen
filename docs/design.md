@@ -1,118 +1,88 @@
 # Preen 系统架构与设计文档
 
-## 1. 定位与边界
+## 1. 定位与架构原则
 
-本地 AI 编程客户端（Claude Code、Codex CLI、Gemini CLI、Cursor 等）普遍依赖两类本地扩展：**Skills**（以 `SKILL.md` 为核心的指令与脚本目录）与 **MCP Servers**（通过 `stdio` 或 `HTTP/SSE` 暴露工具的服务）。
+本地多 AI 编程工具生态（16 款主流配置宿主 + 21 款 CLI/IDE Agent）存在技能目录分散、MCP 配置异构、缓存膨胀以及多模型限流切换困难等问题。**Preen** 以四大工程原则保持轻量与高可靠：
 
-**Preen** 专注于解决这两类本地资产的集中管理问题，保持极简清晰的职责边界：
-
-1. **只管 Skills 与 MCP**：不引入复杂的场景编排（Profiles）或独立同步工作流，所有针对各 Agent 的启用/停用开关直接内聚在每个 Skill 与 MCP 服务的管理面板中，**拨动开关即刻生效**。
-2. **零流量代理（Zero Runtime Proxy）**：Preen 直接维护宿主 Agent 原生识别的技能软链与配置文件，运行时**不拦截、不中转** MCP 通信流量，关闭 Preen 界面不影响任何 Agent 正常工作。
-3. **非破坏性原位更新（Non-Destructive In-Place Apply）**：开启或关闭某个 Agent 上的 MCP 条目时，仅原位增删由 Preen 托管的键名，完整保留宿主配置文件中的其他手写参数、登录态、未纳管 MCP 条目与注释。
+1. **零流量代理与零后台守护进程（Zero Proxy & Zero Daemon）**：Preen 直接维护标准 `~/.agents/skills`、`~/.agents/workflows` 与各宿主原生配置文件，通过跨进程文件锁（`File::lock`）与**读时自动解锁（Read-Time Auto-Unlock）**维护动态额度账本，不驻留后台数据库或网络代理，关闭 Preen 不影响任何客户端运行。
+2. **非破坏性原位合并（Lossless In-Place Mutation）**：
+   - TOML（Codex `~/.codex/config.toml`）基于 `toml_edit` 原位更新，完整保留注释、空行、未知扩展字段及用户显式 `untrusted` 项目安全策略。
+   - JSON / JSONC（Zed `settings.json`、VS Code `mcp.json`、OpenCode `opencode.jsonc`、Claude Code 等）支持顶层键精准切片写回与每服务对象原位合并，保留全文件手写 `//` / `/* */` 注释与扩展属性（`autoApprove`、`timeout`、`inputs` 等）。
+3. **严格托管账本与软链边界保护（Ownership Ledger & Symlink Safety）**：`state.json` v2 精确追踪每一项由 Preen 挂载的 Skill（`Universal` 或单客户端）、MCP 键与已编译工作流触发器；清理或重置 Agent 数据时严守不跟随软链（`no-follow`）与共享目录隔离（如 `~/.gemini` 内 Gemini CLI 与 Antigravity 共居隔离）。
+4. **渲染帧零磁盘 I/O（Zero Render-Frame I/O）**：GPUI 桌面端所有扫描、Git 拉取、额度探测与同步均运行在后台执行器，辅以 4 秒轻量 `mtime` 指纹监听自动感知外部终端变更。
 
 ## 2. 模块分层
 
-工程采用与系列项目一致的 Rust **Edition 2024** 单包结构（`#![forbid(unsafe_code)]`），默认开启 `gui` 特性，支持 `--no-default-features` 编译纯命令行版本。
+工程采用 Rust **Edition 2024** 单包结构（非 Windows 平台 `#![forbid(unsafe_code)]`，Windows 仅限受控 Win32 窗口/托盘消息泵），默认开启 `gui` 特性，支持 `--no-default-features` 构建纯命令行版本。
 
 ```text
 Preen
-├── src/main.rs                 # 启动引导（Win32 控制台适配 + preen::cli::run()）
-├── src/cli/                    # clap 命令行入口（桌面启动、scan、skill、mcp、doctor）
-├── src/core/
-│   ├── model.rs                # SkillEntry、McpServerEntry、AgentId 领域模型
-│   ├── registry.rs             # preen.toml 主配置与 state.json 托管账本读写
-│   ├── skill_store.rs          # SKILL.md Frontmatter 校验、本地/Git 导入、软链与复制执行器
-│   ├── apply.rs                # 开关切换时的即时原位写入、软链增删与自动备份
-│   └── mcp_probe.rs            # 按需 MCP 握手探测（initialize + tools/list）与 Token 估算
-├── src/adapters/               # 各宿主 Agent 适配器（AgentAdapter Trait 实现）
+├── src/main.rs                     # 启动引导（Win32 控制台适配 + preen::cli::run()）
+├── src/i18n.rs                     # 中/英双语词典与全局实时语言切换（零中文残留校验）
+├── src/cli/                        # clap 全量 --json 命令行（scan/auto/skill/mcp/agent/provider/quota/route/flow/backup/doctor/update）
 │   ├── mod.rs
-│   ├── claude_code.rs          # ~/.claude.json、~/.claude/skills/
-│   ├── codex.rs                # ~/.codex/config.toml (toml_edit 无损编辑)、~/.codex/skills/
-│   ├── gemini_cli.rs           # ~/.gemini/settings.json、~/.gemini/skills/
-│   └── cursor.rs               # ~/.cursor/mcp.json、~/.cursor/skills/
-├── src/secret/                 # 环境变量占位引用（${env:VAR}）与界面密码掩码
-├── src/platform/               # 跨平台配置路径、原子文件替换、单实例锁、桌面快捷方式
-├── src/update/                 # GitHub Releases 版本检查与自更新控制器
-└── src/gui/                    # #[cfg(feature = "gui")] 基于 perch-ui (GPUI) 的桌面界面
-    ├── shell.rs                # 无边框窗口外壳、合成器模糊探测、左侧通高导航与顶栏
-    ├── state.rs                # 响应式视图状态与异步握手探测任务
-    ├── theme.rs                # Preen 专属紫晶（Amethyst）默认主题注册与领域辅色
-    └── views/                  # Overview、Skills、MCP Servers、Settings 四大视图
+│   ├── agent_cmd.rs                # 21 款 Agent 盘点、卸载与瘦身重置命令
+│   └── flow_cmd.rs                 # 供应商额度账本、确定性角色路由与 Stage DAG 工作流命令
+├── src/core/
+│   ├── model.rs                    # 16 AgentId 能力矩阵、Skill/MCP/漂移与自动配置计划模型
+│   ├── registry.rs                 # preen.toml 与 state.json v2 跨进程加锁读写（.preen-registry.lock）
+│   ├── skill_store.rs              # 三层容错 SKILL.md 解析、Git 协议白名单+超时浅克隆、SHA-256 内容哈希
+│   ├── skill_catalog.rs            # 标准 ~/.agents/skills 与自定义 [[skill_sources]] 聚合目录
+│   ├── skill_sync.rs               # 原位纳管（Adopt）、漂移检测与非破坏性挂载修复
+│   ├── apply.rs                    # 干跑计划（plan_auto_configure）、冲突策略与跨端即时应用引擎
+│   ├── mcp_probe.rs                # 按需 Stdio / Streamable HTTP / Legacy SSE 握手与 Schema Token 估算
+│   ├── agent_manager.rs            # 21 款 Agent 跨渠道二进制（PATH/bun/npm/fnm/brew/uv/winget）与存储扫描
+│   ├── agent_lifecycle.rs          # 渠道感知卸载与 SafeSlim / FullReset 软链安全清理
+│   ├── provider_quota.rs           # 供应商窗口模型、quota.json 文件锁 + 读时自动解锁、确定性角色路由器
+│   └── workflow.rs                 # Stage DAG 状态机（产物/测试/审批三道门禁）、Codex 版本自适应执行器与跨端转译器
+├── src/adapters/                   # 16 主流客户端无损适配器（Claude Code, Codex, Gemini CLI, OMP, Pi, Antigravity, Cursor,
+│                                   #   Windsurf, OpenCode, Cline, Roo Code, VS Code Copilot, Zed, Claude Desktop, Trae, Kiro）
+├── src/secret/                     # ${env:VAR} 跨客户端占位符双向转译、探测展开与敏感凭据遮罩
+├── src/platform/                   # 跨平台路径、同目录原子写+滚动备份、软链/NTFS Junction、0600 Token 认证单实例锁、带超时进程执行器
+├── src/update/                     # GitHub Releases HTTPS 白名单检查、SHA-256 校验与原子自更新重启握手
+└── src/gui/                        # #[cfg(feature = "gui")] 基于 perch-ui (GPUI 0.3) 的紫晶桌面工作台
+    ├── mod.rs / shell.rs / tray.rs # 跨平台无边框壳层、Linux ksni + Win/macOS 原生常驻系统托盘与隐藏态指纹巡检
+    ├── state.rs / theme.rs         # Preen Amethyst 紫晶深浅色 + 8 套 IDE 主题（WCAG 校验）与全状态缓存
+    └── views/                      # Overview、Skills、MCP、Agents、Providers、Workflows 六大主视图 + 命令面板 + 920×640 设置工作台
 ```
 
-## 3. 本地存储布局与配置模型
+## 3. 本地存储布局与并发账本
 
-### 3.1 目录结构
-
-遵循各操作系统标准规范（以 Linux 为例）：
+遵循各操作系统标准规范（同时提供 `~/.agents/` 跨工具开放标准目录）：
 
 ```text
-~/.config/preen/
-├── preen.toml                  # 声明式主配置（已纳管的 Skills、MCP 服务及各 Agent 启用列表）
-└── ui.toml                     # 窗口尺寸、当前主题 ID、缩放比例等界面偏好
+~/.agents/
+├── skills/                         # 跨客户端通用标准技能仓库（Universal Skills Store）
+│   ├── preen/SKILL.md              # 按需安装的官方内置 Preen CLI 自省技能（preen skill install-self）
+│   ├── preen-routing-policy/       # 按需同步的全局确定性角色路由守则技能
+│   └── <skill-id>/SKILL.md
+└── workflows/                      # 跨客户端阶段门禁工作流定义（零硬编码预设，后台自动持久化）
+    └── <workflow-id>.toml
 
-~/.local/share/preen/
-├── skills/                     # 统一技能仓库（每个子目录包含 SKILL.md 及附属资源）
-│   ├── rust-gpui-craft/
-│   └── sql-query-audit/
-├── state.json                  # 托管账本：记录已写入各 Agent 的键名与软链路径，防止误删非托管项
-└── backups/                    # 修改宿主配置文件前自动保留的最近滚动备份（用于异常恢复）
+~/.config/preen/                    # Windows: %APPDATA%\preen
+├── preen.toml                      # 声明式主配置（skill_sources, skills, mcp_servers, providers, models, routing, workflows）
+└── ui.toml                         # 主题、语言、缩放、窗口尺寸与关闭/托盘驻留偏好
+
+~/.local/share/preen/               # Windows: %LOCALAPPDATA%\preen
+├── state.json                      # v2 托管账本（skill_mounts, managed_mcps, managed_workflows）
+├── quota.json                      # 动态供应商余量、重置时间戳与供应商/单模型独立冷却账本
+├── .preen-registry.lock            # 保护 preen.toml + state.json 跨进程并发读改写的排他文件锁
+├── .preen-quota.lock               # 保护 quota.json 跨进程并发上报与自愈冷却的排他文件锁
+├── .preen-gui.lock / .wake         # 单实例文件锁与 0600 权限 128-bit 随机令牌回环唤醒端点
+└── backups/                        # 按客户端与多宿主隔离的写前滚动配置快照及 Agent 重置前配置备份
 ```
 
-### 3.2 注册表示例（`preen.toml`）
+## 4. 关键子系统机制
 
-结构扁平直观，每个资产直接声明当前启用的 `agents` 列表：
+### 4.1 确定性角色路由与零守护进程额度自愈（`provider_quota`）
 
-```toml
-version = 1
+- **三级选举流水线**：`resolve_role_route` 按 `(1) 角色显式候选梯队 -> (2) 匹配角色标签的模型池动态评分 -> (3) 本机已安装 CLI 兜底` 选出唯一胜出 `(Agent, Model)`，结合低额避让（`-25`）与窗口重置前高余量优先消耗奖励（Burn-urgency `+8`）。
+- **单模型 vs 供应商独立冷却**：单个旗舰模型触发 HTTP 429 仅冻结该模型 ID，不影响同一订阅下的轻量或备用模型；下次读取 `quota.json` 时若 `cooldown_until <= now` 或滚动窗口 `reset_at <= now`，`unlock_expired_at` 自动解锁恢复。
 
-[skills.rust-gpui-craft]
-source = { kind = "local", path = "skills/rust-gpui-craft" }
-agents = ["claude-code", "codex", "gemini-cli", "cursor"]
-tags = ["rust", "gpui"]
+### 4.2 确定性阶段门禁工作流与安全边界（`workflow`）
 
-[skills.webapp-e2e-runner]
-source = { kind = "git", repo = "https://github.com/anthropics/skills.git", subpath = "webapp-testing" }
-agents = ["claude-code", "gemini-cli"]
-
-[mcp_servers.waldo]
-transport = "http"
-url = "http://127.0.0.1:8787/mcp"
-headers = { Authorization = "Bearer ${env:WALDO_MCP_TOKEN}" }
-agents = ["claude-code", "codex", "gemini-cli", "cursor"]
-
-[mcp_servers.postgres-local]
-transport = "stdio"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/dev"]
-env = { PGCONNECT_TIMEOUT = "5" }
-agents = ["claude-code"]
-```
-
-## 4. 即时启停与无损写入机制
-
-由于不设独立的“同步确认页”，用户在 `Skills` 或 `MCP 服务` 界面点击某个 Agent 的开关（或修改 MCP 参数保存）时，`core::apply` 会立即对该 Agent 执行轻量原子更新：
-
-1. **托管账本隔离（Ownership Ledger）**：
-   - `state.json` 记录每个 Agent 配置文件中由 Preen 写入的 MCP 键名与技能目录名。
-   - 关闭某个 MCP 开关时，仅移除宿主配置中的该键；宿主配置中用户自己手写的其他 MCP 服务在扫描时标记为“外部未纳管”，用户可选择一键导入，未导入前 Preen 绝不触碰。
-2. **格式保真编辑（Format-Preserving AST）**：
-   - TOML 配置（如 Codex `~/.codex/config.toml`）通过 `toml_edit` 原位更新 `[mcp_servers.<name>]`，完整保留注释、空行与字段顺序。
-   - JSON 配置（如 Claude Code、Gemini CLI、Cursor）解析为保序 `serde_json::Map`，仅就地修改 `mcpServers` 子对象中的目标键。
-3. **软链优先与跨平台回退**：
-   - 启用 Skill 时，Linux / macOS 默认在目标 Agent 的 `skills/` 目录下创建指向 `~/.local/share/preen/skills/<name>` 的符号链接；停用时仅删除该符号链接。
-   - Windows 环境下优先尝试目录联接（Junction / Symlink），无权限时自动回退为原子目录复制。
-4. **写前滚动备份与原子替换**：
-   - 每次修改宿主配置文件前，自动在 `backups/<agent>/` 保留最近 N 份原文件快照，并通过同目录临时文件 + `fsync` + 原子 `rename` 落盘，防止写入中断损坏宿主配置。
-
-## 5. 按需 MCP 握手探测与 Token 估算
-
-`mcp_probe` 仅在用户点击“握手探测”或运行 `preen doctor` 时按需执行（零后台轮询）：
-
-- **协议握手校验**：对 `stdio` 服务拉起带超时保护（默认 8 秒）的临时子进程，完成 JSON-RPC `initialize` 与 `tools/list` 后立即回收；对 `HTTP/SSE` 端点执行标准握手与连通耗时测量。
-- **上下文 Token 估算**：统计返回的 `tools` 数量及 `description` + `inputSchema` 字节体积，估算该服务常驻占用系统提示词的 Token 量，直观呈现在 MCP 详情与 Agent 汇总卡片上。
-
-## 6. 安全边界
-
-- **敏感字段脱敏**：支持 `${env:VAR}` 引用环境变量；UI 中涉及 Token、密钥与请求头的值默认采用 `perch_ui::input::TextInput` 密码遮罩显示，支持按需显隐。
-- **路径安全校验**：导入技能目录或创建软链时严格校验名称合法性，拒绝 `..` 路径穿越或越界删除非软链的未知用户目录。
+- **项目级状态机（`.preen/flow/<slug>/state.json` + `.state.lock`）**：每次调用 `preen flow next <slug>` 依次强制执行三道确定性门禁：
+  1. **产物契约门禁**：所有声明的 `outputs` 必须位于工作区相对路径内（严禁 `..` 越界或未校验的 `{{task}}` 路径拼接）且文件非空；
+  2. **测试命令门禁**：带超时保护执行 `check_command`（自由文本任务通过 `$PREEN_FLOW_TASK` 环境变量安全传入，杜绝 Shell 命令注入），非零退出码按 `on_fail_goto` 与 `max_retries` 自动打回开发阶段闭环修复；
+  3. **人工审批门禁**：`require_approval = true` 阶段必须经 `preen flow approve <slug>` 显式签字后方可推进。
+- **跨端原生转译**：同一套 `.toml` 工作流按目标客户端生态编译为 Claude `.js`、Kiro `.workflow.yaml`、Gemini CLI `.toml`、OpenCode/Cursor/Windsurf/Cline/Roo/Trae `.md` 命令或手动触发型 `SKILL.md`（`disable-model-invocation: true`），所有生成产物哈希记录于 `managed_workflows` 账本，卸载时干净移除。

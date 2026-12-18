@@ -1,41 +1,52 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
   <title id="title">Preen</title>
-  <desc id="description">Faceted Amethyst feather-prism crystal with aquamarine protocol nodes on a deep obsidian-amethyst tile.</desc>
+  <desc id="description">Three tapered isometric amethyst plates with a four-point skill spark and client nodes on a deep obsidian-amethyst tile.</desc>
   <defs>
     <clipPath id="surface-clip">
       <path d="M 72 8 L 184 8 C 226 8 248 30 248 72 L 248 184 C 248 226 226 248 184 248 L 72 248 C 30 248 8 226 8 184 L 8 72 C 8 30 30 8 72 8 Z"/>
     </clipPath>
     <linearGradient id="surface" x1="20" y1="8" x2="236" y2="248" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#241E3A"/>
-      <stop offset="55%" stop-color="#151724"/>
-      <stop offset="100%" stop-color="#0D0F16"/>
+      <stop offset="0%" stop-color="#281e42"/>
+      <stop offset="55%" stop-color="#171229"/>
+      <stop offset="100%" stop-color="#0d0917"/>
     </linearGradient>
-    <radialGradient id="surface-glow" cx="128" cy="82" r="134" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#B396FF" stop-opacity="0.38"/>
-      <stop offset="60%" stop-color="#5B3CC4" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#0D0F16" stop-opacity="0"/>
+    <radialGradient id="surface-glow" cx="128" cy="84" r="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a277ff" stop-opacity="0.40"/>
+      <stop offset="60%" stop-color="#5b3cc4" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0d0917" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="surface-rim" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
-      <stop offset="45%" stop-color="#C4ADFF" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#5B3CC4" stop-opacity="0.06"/>
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="45%" stop-color="#c4adff" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#9c7af2" stop-opacity="0.05"/>
     </linearGradient>
-    <linearGradient id="plume-left" x1="68" y1="46" x2="136" y2="196" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FAF8FF"/>
-      <stop offset="48%" stop-color="#D7C6FF"/>
-      <stop offset="100%" stop-color="#8F6CEB"/>
+    <linearGradient id="layer3-top" x1="60" y1="144" x2="196" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7c5cd4"/>
+      <stop offset="100%" stop-color="#482c9e"/>
     </linearGradient>
-    <linearGradient id="plume-right" x1="124" y1="54" x2="196" y2="202" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C4ADFF"/>
-      <stop offset="55%" stop-color="#7B56DB"/>
-      <stop offset="100%" stop-color="#4A2EA8"/>
+    <linearGradient id="layer3-side" x1="56" y1="172" x2="200" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4b2f9c"/>
+      <stop offset="100%" stop-color="#28165e"/>
     </linearGradient>
-    <linearGradient id="aqua-link" x1="72" y1="154" x2="188" y2="198" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7CE8EE"/>
-      <stop offset="100%" stop-color="#2BB5C0"/>
+    <linearGradient id="layer2-top" x1="60" y1="108" x2="196" y2="164" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c2a6ff"/>
+      <stop offset="100%" stop-color="#7a52e8"/>
     </linearGradient>
-    <filter id="gem-shadow" x="-30%" y="-30%" width="160%" height="170%">
-      <feDropShadow dx="0" dy="10" stdDeviation="7" flood-color="#060711" flood-opacity="0.60"/>
+    <linearGradient id="layer2-side" x1="56" y1="136" x2="200" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6841d1"/>
+      <stop offset="100%" stop-color="#402394"/>
+    </linearGradient>
+    <linearGradient id="layer1-top" x1="70" y1="48" x2="186" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#f0eaff"/>
+      <stop offset="100%" stop-color="#cbb6ff"/>
+    </linearGradient>
+    <linearGradient id="layer1-side" x1="56" y1="98" x2="200" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#bfa6ff"/>
+      <stop offset="100%" stop-color="#8b63f2"/>
+    </linearGradient>
+    <filter id="plate-shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="8" stdDeviation="6" flood-color="#060411" flood-opacity="0.60"/>
     </filter>
   </defs>
 
@@ -45,19 +56,26 @@
     <path d="M 72 8 L 184 8 C 226 8 248 30 248 72 L 248 184 C 248 226 226 248 184 248 L 72 248 C 30 248 8 226 8 184 L 8 72 C 8 30 30 8 72 8 Z" fill="none" stroke="url(#surface-rim)" stroke-width="3.5"/>
   </g>
 
-  <g filter="url(#gem-shadow)">
-    <!-- Aquamarine multi-client connection orbit -->
-    <path d="M 64 176 C 96 196 160 196 192 176" fill="none" stroke="url(#aqua-link)" stroke-width="5.5" stroke-linecap="round" stroke-opacity="0.88"/>
-    <circle cx="64" cy="176" r="7.5" fill="#56D4DC"/>
-    <circle cx="192" cy="176" r="7.5" fill="#56D4DC"/>
-    <circle cx="128" cy="204" r="8.5" fill="#7CE8EE"/>
+  <g filter="url(#plate-shadow)">
+    <path d="M 64 168 L 128 203 L 192 168 L 192 180 C 192 183 190 186 187 188 L 134 217 C 130 219 126 219 122 217 L 69 188 C 66 186 64 183 64 180 Z" fill="url(#layer3-side)"/>
+    <path d="M 128 129 L 188 162 C 193 165 193 171 188 174 L 133 204 C 130 206 126 206 123 204 L 68 174 C 63 171 63 165 68 162 Z" fill="url(#layer3-top)"/>
+    <path d="M 68 168 L 123 198 C 126 200 130 200 133 198 L 188 168" fill="none" stroke="#c4adff" stroke-opacity="0.28" stroke-width="1.5"/>
+  </g>
 
-    <!-- Faceted Amethyst Feather-Prism Core -->
-    <path d="M 128 38 L 76 106 L 98 168 L 128 184 Z" fill="url(#plume-left)"/>
-    <path d="M 128 38 L 180 106 L 158 168 L 128 184 Z" fill="url(#plume-right)"/>
-    <!-- Crisp internal facet lines -->
-    <path d="M 76 106 L 128 122 L 180 106" fill="none" stroke="#FFFFFF" stroke-opacity="0.46" stroke-width="2"/>
-    <path d="M 90 142 L 128 154 L 166 142" fill="none" stroke="#E9DFFF" stroke-opacity="0.34" stroke-width="1.8"/>
-    <path d="M 128 38 L 128 204" fill="none" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="2.5" stroke-linecap="round"/>
+  <g filter="url(#plate-shadow)">
+    <path d="M 58 128 L 128 166 L 198 128 L 198 140 C 198 143 196 146 193 148 L 134 180 C 130 182 126 182 122 180 L 63 148 C 60 146 58 143 58 140 Z" fill="url(#layer2-side)"/>
+    <path d="M 128 86 L 194 122 C 199 125 199 131 194 134 L 133 167 C 130 169 126 169 123 167 L 62 134 C 57 131 57 125 62 122 Z" fill="url(#layer2-top)"/>
+    <path d="M 62 128 L 123 161 C 126 163 130 163 133 161 L 194 128" fill="none" stroke="#ede6ff" stroke-opacity="0.52" stroke-width="1.5"/>
+  </g>
+
+  <g filter="url(#plate-shadow)">
+    <path d="M 52 88 L 128 129 L 204 88 L 204 100 C 204 103 202 106 199 108 L 134 143 C 130 145 126 145 122 143 L 57 108 C 54 106 52 103 52 100 Z" fill="url(#layer1-side)"/>
+    <path d="M 128 43 L 200 82 C 205 85 205 91 200 94 L 133 130 C 130 132 126 132 123 130 L 56 94 C 51 91 51 85 56 82 Z" fill="url(#layer1-top)"/>
+    <path d="M 56 88 L 123 124 C 126 126 130 126 133 124 L 200 88" fill="none" stroke="#ffffff" stroke-opacity="0.78" stroke-width="1.5"/>
+    <g transform="translate(128, 87) scale(1, 0.56)">
+      <path d="M 0 -24 Q 4.5 -4.5 23 0 Q 4.5 4.5 0 24 Q -4.5 4.5 -23 0 Q -4.5 -4.5 0 -24 Z" fill="#5b3cc4"/>
+      <circle cx="-33" cy="0" r="6.8" fill="#0ea5b7"/>
+      <circle cx="33" cy="0" r="6.8" fill="#0ea5b7"/>
+    </g>
   </g>
 </svg>

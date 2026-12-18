@@ -259,11 +259,7 @@ mod tests {
             header.set_mode(0o755);
             header.set_cksum();
             builder
-                .append_data(
-                    &mut header,
-                    "preen-0.2.0-linux-x86_64/preen",
-                    &fake_bin[..],
-                )
+                .append_data(&mut header, "preen-0.2.0-linux-x86_64/preen", &fake_bin[..])
                 .unwrap();
             let enc = builder.into_inner().unwrap();
             enc.finish().unwrap();
