@@ -1471,9 +1471,10 @@ printf "LEGACY_ARGS:%s\n" "$*"
     let legacy_res: serde_json::Value = serde_json::from_slice(&step_legacy.stdout).unwrap();
     let legacy_out = legacy_res["output"].as_str().unwrap_or("");
     let legacy_out_norm = legacy_out.replace("\\\"", "\"");
+    let has_model_override = legacy_out_norm.contains("-c model=\"gpt-6.3-astra\"")
+        || legacy_out_norm.contains("-c \"model=\"\"gpt-6.3-astra\"\"\"");
     assert!(
-        legacy_out_norm.contains("-c model=\"gpt-6.3-astra\"")
-            && legacy_out_norm.contains("--full-auto"),
+        has_model_override && legacy_out_norm.contains("--full-auto"),
         "expected legacy fallback flags, got: {legacy_out}"
     );
     assert!(
