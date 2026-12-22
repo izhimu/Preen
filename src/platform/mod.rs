@@ -14,6 +14,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -250,6 +251,12 @@ impl PreenPaths {
         self.universal_skills_dir()
     }
 
+    /// Internal parked store (`~/.local/share/preen/parked-skills`) for store-backed Skills whose
+    /// `universal` target (`~/.agents/skills`) has been explicitly disabled by the user.
+    pub fn parked_skills_store_dir(&self) -> PathBuf {
+        self.data_dir.join("parked-skills")
+    }
+
     /// Legacy v1 Preen skills store directory (`~/.local/share/preen/skills` on Unix/macOS,
     /// `%LOCALAPPDATA%\preen\skills` on Windows) retained for seamless backward compatibility
     /// and automatic migration into `~/.agents/skills`.
@@ -281,10 +288,14 @@ impl PreenPaths {
         true
     }
 
-    /// Returns `true` if `path` resides inside either the primary standard `~/.agents/skills`
-    /// store or the legacy `data_dir/skills` store.
+    /// Returns `true` if `path` resides inside the primary standard `~/.agents/skills` store,
+    /// the parked store `data_dir/parked-skills`, or the legacy `data_dir/skills` store.
     pub fn is_within_managed_skills_store(&self, path: &Path) -> bool {
-        for root in [self.skills_store_dir(), self.legacy_skills_store_dir()] {
+        for root in [
+            self.skills_store_dir(),
+            self.parked_skills_store_dir(),
+            self.legacy_skills_store_dir(),
+        ] {
             let matches_root = match (fs::canonicalize(path), fs::canonicalize(&root)) {
                 (Ok(p), Ok(r)) => p.starts_with(&r) && p != r,
                 _ => path.starts_with(&root) && path != root,
@@ -323,11 +334,16 @@ impl PreenPaths {
             .or_else(|| trimmed.strip_prefix("skills\\"))
             .unwrap_or(trimmed);
         let primary = join_cross_platform_rel(&self.skills_store_dir(), rel_in_store);
+        let parked = join_cross_platform_rel(&self.parked_skills_store_dir(), rel_in_store);
         let legacy = join_cross_platform_rel(&self.data_dir, trimmed);
-        if fs::symlink_metadata(&primary).is_ok() || fs::symlink_metadata(&legacy).is_err() {
+        if fs::symlink_metadata(&primary).is_ok() {
             primary
-        } else {
+        } else if fs::symlink_metadata(&parked).is_ok() {
+            parked
+        } else if fs::symlink_metadata(&legacy).is_ok() {
             legacy
+        } else {
+            primary
         }
     }
 
@@ -416,6 +432,20 @@ pub struct BackupInfo {
 
 /// Atomically writes `content` to `target` via a same-directory temp file + `sync_all` + `rename`.
 pub fn atomic_write_str(target: &Path, content: &str) -> Result<()> {
+    atomic_write_str_with_mode(target, content, false)
+}
+
+/// Atomically writes sensitive configuration/ledger `content` to `target`, enforcing `0o600`
+/// owner-only permissions on Unix even if an older world-readable file previously existed.
+pub fn atomic_write_secret_str(target: &Path, content: &str) -> Result<()> {
+    atomic_write_str_with_mode(target, content, true)
+}
+
+fn atomic_write_str_with_mode(
+    target: &Path,
+    content: &str,
+    enforce_owner_only: bool,
+) -> Result<()> {
     let parent = target.parent().context("目标文件路径缺少父目录")?;
     fs::create_dir_all(parent).with_context(|| format!("创建父目录失败：{}", parent.display()))?;
 
@@ -432,7 +462,7 @@ pub fn atomic_write_str(target: &Path, content: &str) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let perm = if target.exists() {
+            let perm = if !enforce_owner_only && target.exists() {
                 fs::metadata(target)
                     .map(|m| m.permissions())
                     .unwrap_or_else(|_| fs::Permissions::from_mode(0o600))
@@ -441,6 +471,8 @@ pub fn atomic_write_str(target: &Path, content: &str) -> Result<()> {
             };
             let _ = file.set_permissions(perm);
         }
+        #[cfg(not(unix))]
+        let _ = enforce_owner_only;
         file.write_all(content.as_bytes())
             .with_context(|| format!("写入临时文件失败：{}", tmp_path.display()))?;
         file.sync_all()
@@ -453,6 +485,8 @@ pub fn atomic_write_str(target: &Path, content: &str) -> Result<()> {
     }
     Ok(())
 }
+
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a rolling backup of `target` (when existing content differs) in `backup_dir` before
 /// atomically writing `new_content`, pruning backups older than `max_backups`.
@@ -474,7 +508,8 @@ pub fn atomic_write_with_backup(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config");
-        let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = format!("{}-{seq:04}", Utc::now().format("%Y%m%d-%H%M%S-%6f"));
         let bak_path = backup_dir.join(format!("{base_name}.{stamp}.bak"));
         fs::copy(target, &bak_path)
             .with_context(|| format!("写入配置备份失败：{}", bak_path.display()))?;
@@ -551,16 +586,39 @@ pub fn restore_latest_backup(target: &Path, backup_dir: &Path) -> Result<PathBuf
 
 /// Recursively copies a skill directory while skipping VCS/OS clutter (`.git`, `.DS_Store`,
 /// `Thumbs.db`), rejecting parent-traversal components, guarding against symlink cycles,
-/// dereferencing valid internal symlinks safely, and preserving Unix executable mode bits.
+/// rejecting symlinks that escape the `src` root directory, and preserving Unix mode bits.
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    let mut visited = HashSet::new();
-    if let Ok(canon) = fs::canonicalize(src) {
-        visited.insert(canon);
-    }
-    copy_dir_recursive_inner(src, dst, &mut visited)
+    copy_dir_recursive_bounded(src, dst, src)
 }
 
-fn copy_dir_recursive_inner(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) -> Result<()> {
+/// Recursively copies `src` to `dst` while ensuring every dereferenced symlink target stays
+/// strictly inside `allowed_root` (preventing untrusted Git/local skill symlink escape attacks).
+pub fn copy_dir_recursive_bounded(src: &Path, dst: &Path, allowed_root: &Path) -> Result<()> {
+    if !src.is_dir() {
+        bail!("源技能目录不存在：{}", src.display());
+    }
+    let canon_root = fs::canonicalize(allowed_root)
+        .with_context(|| format!("解析安全边界目录失败：{}", allowed_root.display()))?;
+    let canon_src =
+        fs::canonicalize(src).with_context(|| format!("解析源技能目录失败：{}", src.display()))?;
+    if !canon_src.starts_with(&canon_root) {
+        bail!(
+            "安全拦截：源目录越出允许根目录边界（{} 不在 {} 内）",
+            src.display(),
+            allowed_root.display()
+        );
+    }
+    let mut visited = HashSet::new();
+    visited.insert(canon_src);
+    copy_dir_recursive_inner(src, dst, &canon_root, &mut visited)
+}
+
+fn copy_dir_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    canon_root: &Path,
+    visited: &mut HashSet<PathBuf>,
+) -> Result<()> {
     if !src.is_dir() {
         bail!("源技能目录不存在：{}", src.display());
     }
@@ -586,16 +644,24 @@ fn copy_dir_recursive_inner(src: &Path, dst: &Path, visited: &mut HashSet<PathBu
         let sym_meta = fs::symlink_metadata(&src_path)
             .with_context(|| format!("读取文件元信息失败：{}", src_path.display()))?;
 
-        if sym_meta.file_type().is_symlink() {
-            // Safely dereference non-cyclic symlinks; skip broken links rather than crashing.
+        if is_link_or_junction(&sym_meta) {
+            // Safely dereference non-cyclic internal symlinks; reject symlinks escaping `canon_root`.
             let Ok(canon_target) = fs::canonicalize(&src_path) else {
                 continue;
             };
+            if !canon_target.starts_with(canon_root) {
+                bail!(
+                    "安全拦截：检测到越界符号链接 {} -> {}（超出允许根目录 {}）",
+                    src_path.display(),
+                    canon_target.display(),
+                    canon_root.display()
+                );
+            }
             if canon_target.is_dir() {
                 if !visited.insert(canon_target.clone()) {
                     continue;
                 }
-                let res = copy_dir_recursive_inner(&canon_target, &dst_path, visited);
+                let res = copy_dir_recursive_inner(&canon_target, &dst_path, canon_root, visited);
                 visited.remove(&canon_target);
                 res?;
             } else if canon_target.is_file() {
@@ -608,7 +674,7 @@ fn copy_dir_recursive_inner(src: &Path, dst: &Path, visited: &mut HashSet<PathBu
             {
                 continue;
             }
-            let res = copy_dir_recursive_inner(&src_path, &dst_path, visited);
+            let res = copy_dir_recursive_inner(&src_path, &dst_path, canon_root, visited);
             if let Some(ref c) = canon {
                 visited.remove(c);
             }
@@ -937,8 +1003,55 @@ pub fn acquire_exclusive_file_lock(lock_path: &Path) -> Result<ExclusiveFileLock
     })
 }
 
+/// Places `cmd` into its own isolated process group on Unix (`setpgid(0, 0)`) so timeout/cleanup
+/// can terminate wrapper binaries (`npx`, `uvx`, `sh -c`) together with all descendant processes.
+pub fn configure_isolated_process_group(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Safely terminates `child` and all descendant processes in its process group / tree without
+/// `unsafe` FFI, preventing orphaned grandchildren from holding stdio pipes open forever.
+pub fn kill_process_tree_safe(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        if pid > 1 {
+            let neg_pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &neg_pgid])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        if pid > 0 {
+            let mut tk = std::process::Command::new("taskkill");
+            configure_hidden_process(&mut tk);
+            let _ = tk
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Runs `cmd` with a bounded `timeout`, draining stdout and stderr concurrently on background
-/// threads so large pipe outputs never deadlock, and killing/reaping the child process on timeout.
+/// threads so large pipe outputs never deadlock, and killing/reaping the entire process group on timeout.
 pub fn run_command_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
@@ -948,6 +1061,7 @@ pub fn run_command_with_timeout(
     use std::process::{ExitStatus, Output, Stdio};
     use std::time::{Duration, Instant};
 
+    configure_isolated_process_group(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -983,12 +1097,11 @@ pub fn run_command_with_timeout(
             break st;
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree_safe(&mut child);
             let _ = out_reader.join();
             let _ = err_reader.join();
             bail!(
-                "{context_label} 执行超时（>{}s），已安全终止进程",
+                "{context_label} 执行超时（>{}s），已安全终止进程树",
                 timeout.as_secs()
             );
         }

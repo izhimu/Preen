@@ -16,9 +16,9 @@ use serde_json::json;
 
 use crate::{
     core::{
-        agent_manager::{ManagedAgentId, scan_agent_inventory},
+        agent_manager::{ManagedAgentId, scan_agent_presence_fast},
         apply::inspect_host_agents,
-        model::AgentId,
+        model::{AgentId, SkillEntry, SkillSource},
         provider_quota::{
             ModelConfig, ProbeJsonPayload, ProviderConfig, QuotaHealthLevel, QuotaLedger,
             QuotaWindowKind, RoleCandidateRule, RoutingRoleConfig, WorkflowBackendKind,
@@ -27,9 +27,10 @@ use crate::{
         },
         registry::{OwnershipLedger, PreenConfig},
         workflow::{
-            WorkflowDefinition, advance_workflow_run, approve_current_stage, build_stage_dispatch,
-            delete_managed_workflow, execute_current_stage_headless, import_workflow_toml_file,
-            load_flow_run_state, load_workflow_definition, new_blank_workflow_definition,
+            WorkflowDefinition, advance_workflow_run, approve_current_stage_checked,
+            build_stage_dispatch, delete_managed_workflow, execute_current_stage_headless,
+            import_workflow_toml_file, load_flow_run_state, load_workflow_definition,
+            new_blank_workflow_definition, record_active_flow_pointer_best_effort,
             save_workflow_definition, scan_workflows_store, set_workflow_agent_enabled,
             start_workflow_run, sync_global_routing_policy_skill,
         },
@@ -547,6 +548,10 @@ pub fn run_quota_command(
             resets_at,
             reason,
         } => {
+            validate_safe_slug(&provider)?;
+            if !config.providers.is_empty() && !config.providers.contains_key(&provider) {
+                bail!("未知供应商 `{provider}`（请先运行 `preen provider list` 核对已注册供应商）");
+            }
             let now = Utc::now();
             let pct = match remaining {
                 Some(raw) => {
@@ -605,6 +610,18 @@ pub fn run_quota_command(
         } => {
             if model.is_none() && provider.is_none() {
                 bail!("请通过 `--model <id>` 或 `--provider <id>` 指定冷却目标");
+            }
+            if let Some(ref mid) = model {
+                validate_model_id(mid)?;
+                if !config.models.is_empty() && !config.models.contains_key(mid) {
+                    bail!("未知模型 `{mid}`（请先运行 `preen provider list` 核对已注册模型）");
+                }
+            }
+            if let Some(ref pid) = provider {
+                validate_safe_slug(pid)?;
+                if !config.providers.is_empty() && !config.providers.contains_key(pid) {
+                    bail!("未知供应商 `{pid}`（请先运行 `preen provider list` 核对已注册供应商）");
+                }
             }
             let dur = parse_compact_duration(&duration)?;
             let now = Utc::now();
@@ -718,11 +735,13 @@ pub fn run_quota_command(
                     .collect(),
             };
             let mut results = Vec::new();
+            let mut any_failed = false;
             for (pid, cmd) in targets {
                 match run_provider_probe_command(paths, &pid, &cmd, Duration::from_secs(8)) {
                     Ok(st) => results.push(json!({"provider": pid, "ok": true, "quota": st})),
                     Err(e) => {
-                        results.push(json!({"provider": pid, "ok": false, "error": e.to_string()}))
+                        any_failed = true;
+                        results.push(json!({"provider": pid, "ok": false, "error": e.to_string()}));
                     }
                 }
             }
@@ -740,6 +759,9 @@ pub fn run_quota_command(
                     }
                 }
             }
+            if any_failed {
+                return Err(crate::cli::SilentExitError(1).into());
+            }
         }
     }
     Ok(())
@@ -752,7 +774,7 @@ pub fn run_route_command(
     action: RouteCommands,
 ) -> Result<()> {
     let quota = QuotaLedger::load_or_default(paths)?;
-    let inv = scan_agent_inventory(paths, false);
+    let inv = scan_agent_presence_fast(paths);
     let now = Utc::now();
 
     let (eff_prov, eff_models, eff_routing) = (
@@ -849,13 +871,27 @@ pub fn run_route_command(
         }
         RouteCommands::SyncSkill => {
             let md = sync_global_routing_policy_skill(paths, &eff_routing)?;
+            let entry = config
+                .skills
+                .entry("preen-routing-policy".to_string())
+                .or_insert_with(|| SkillEntry {
+                    source: SkillSource::Local {
+                        path: "preen-routing-policy".to_string(),
+                    },
+                    agents: BTreeSet::new(),
+                    universal: true,
+                    tags: vec!["preen".into(), "routing".into()],
+                    description: Some("Preen 实时角色选路与委派规则技能".to_string()),
+                });
+            entry.universal = true;
+            config.save(paths)?;
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({"status": "synced", "path": md}))?
                 );
             } else {
-                println!("✓ 已生成全局路由规则技能：{}", md.display());
+                println!("✓ 已生成并纳管全局路由规则技能：{}", md.display());
             }
         }
         RouteCommands::SetRole {
@@ -1270,7 +1306,7 @@ pub fn run_flow_command(
             let ws = resolve_cwd(cwd)?;
             let def = ensure_workflow_loaded(&workflow, config)?;
             let quota = QuotaLedger::load_or_default(paths)?;
-            let inv = scan_agent_inventory(paths, false);
+            let inv = scan_agent_presence_fast(paths);
             let disp = start_workflow_run(
                 &ws,
                 &def,
@@ -1282,6 +1318,7 @@ pub fn run_flow_command(
                 &quota,
                 &inv,
             )?;
+            record_active_flow_pointer_best_effort(Some(paths), &ws, &slug, false);
             print_flow_dispatch(as_json, &disp)?;
         }
         FlowCommands::Status { slug, cwd } => {
@@ -1289,7 +1326,7 @@ pub fn run_flow_command(
             let state = load_flow_run_state(&ws, &slug)?;
             let def = ensure_workflow_loaded(&state.workflow_id, config)?;
             let quota = QuotaLedger::load_or_default(paths)?;
-            let inv = scan_agent_inventory(paths, false);
+            let inv = scan_agent_presence_fast(paths);
             let disp = build_stage_dispatch(
                 &ws,
                 &def,
@@ -1303,8 +1340,26 @@ pub fn run_flow_command(
             print_flow_dispatch(as_json, &disp)?;
         }
         FlowCommands::Approve { slug, cwd } => {
+            let is_ai_subshell = [
+                "CLAUDECODE",
+                "CLAUDE_CODE_ENTRYPOINT",
+                "CODEX_SANDBOX",
+                "CODEX_THREAD_ID",
+                "ANTIGRAVITY_AGENT",
+                "GEMINI_CLI",
+                "OPENCODE",
+            ]
+            .iter()
+            .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
+            if is_ai_subshell || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                bail!(
+                    "拒绝非人工审批：`preen flow approve` 必须由人类用户在交互式终端亲自执行，或在 Preen 桌面端点击「批准当前阶段」（严禁 AI Agent 在后台子进程中自动绕过人工审批门禁）"
+                );
+            }
             let ws = resolve_cwd(cwd)?;
-            let state = approve_current_stage(&ws, &slug)?;
+            let prev = load_flow_run_state(&ws, &slug)?;
+            let def = ensure_workflow_loaded(&prev.workflow_id, config)?;
+            let state = approve_current_stage_checked(&ws, &def, &slug)?;
             if as_json {
                 println!(
                     "{}",
@@ -1312,6 +1367,7 @@ pub fn run_flow_command(
                         "status": "approved",
                         "slug": slug,
                         "stage_index": state.current_stage_index,
+                        "stage_id": state.current_stage_id,
                     }))?
                 );
             } else {
@@ -1325,7 +1381,7 @@ pub fn run_flow_command(
             let prev = load_flow_run_state(&ws, &slug)?;
             let def = ensure_workflow_loaded(&prev.workflow_id, config)?;
             let quota = QuotaLedger::load_or_default(paths)?;
-            let inv = scan_agent_inventory(paths, false);
+            let inv = scan_agent_presence_fast(paths);
             let disp = advance_workflow_run(
                 paths,
                 &ws,
@@ -1344,7 +1400,7 @@ pub fn run_flow_command(
             let state = load_flow_run_state(&ws, &slug)?;
             let def = ensure_workflow_loaded(&state.workflow_id, config)?;
             let quota = QuotaLedger::load_or_default(paths)?;
-            let inv = scan_agent_inventory(paths, false);
+            let inv = scan_agent_presence_fast(paths);
             let disp = build_stage_dispatch(
                 &ws,
                 &def,

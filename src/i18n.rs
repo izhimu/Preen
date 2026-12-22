@@ -512,6 +512,63 @@ pub fn localize_updater_message(raw: &str, lang: Language) -> String {
         "当前安装已被替换，请重新打开 Preen" => {
             return "Installation was replaced on disk — please restart Preen.".to_string();
         }
+        "当前运行的 Windows 程序已被移动或替换，请重新打开 Preen" => {
+            return "Running Windows executable was moved or replaced — please restart Preen."
+                .to_string();
+        }
+        "当前未在 macOS .app 应用包内运行，请将 Preen.app 拖入「应用程序」目录后再升级" =>
+        {
+            return "Preen is not running inside a macOS .app bundle — move Preen.app to Applications before upgrading."
+                .to_string();
+        }
+        "当前直接从只读磁盘映像（/Volumes）运行，请先将 Preen.app 拖入「应用程序」目录" =>
+        {
+            return "Preen is running directly from a mounted disk image (/Volumes) — drag Preen.app into Applications first."
+                .to_string();
+        }
+        "此安装正在更新，请稍后重试" => {
+            return "Another update is already in progress for this installation — please try again shortly."
+                .to_string();
+        }
+        "发行包 SHA-256 校验失败" => {
+            return "Release archive SHA-256 checksum verification failed.".to_string();
+        }
+        "ZIP 发行包 CRC-32 完整性校验失败" => {
+            return "Release ZIP entry CRC-32 integrity check failed.".to_string();
+        }
+        "ZIP 发行包缺少 Preen 可执行文件" => {
+            return "Release ZIP archive is missing the Preen executable.".to_string();
+        }
+        "发行包缺少 Preen 可执行文件" => {
+            return "Release archive is missing the Preen executable.".to_string();
+        }
+        "下载的文件不是有效的 Windows MSI 安装包" => {
+            return "Downloaded file is not a valid Windows MSI installer package.".to_string();
+        }
+        "暂存的 Windows MSI SHA-256 校验失败" => {
+            return "Staged Windows MSI installer failed SHA-256 checksum verification."
+                .to_string();
+        }
+        "Preen 无法运行或版本与发行标签不一致" => {
+            return "Updated Preen executable failed verification or reported a mismatched version."
+                .to_string();
+        }
+        "挂载的 DMG 映像中未找到 Preen.app" => {
+            return "Mounted macOS DMG image does not contain Preen.app.".to_string();
+        }
+        "无法写入 Preen 安装目录" => {
+            return "No write permission in Preen installation directory.".to_string();
+        }
+        "系统安装授权已取消、被拒绝或不可用" => {
+            return "System package authorization was cancelled, denied, or unavailable."
+                .to_string();
+        }
+        "请先检查更新并确认存在可用版本" => {
+            return "Check for updates first to confirm an available release.".to_string();
+        }
+        "尚未就绪或已安排重启" => {
+            return "Update is not ready to restart or restart is already scheduled.".to_string();
+        }
         "更新操作正在执行或等待重启" => {
             return "An update is already in progress or waiting for restart.".to_string();
         }
@@ -551,29 +608,64 @@ pub fn localize_updater_message(raw: &str, lang: Language) -> String {
     if let Some(rest) = trimmed.strip_prefix("GitHub 下载返回 HTTP ") {
         return format!("GitHub download returned HTTP {rest}.");
     }
-    if let Some(rest) = trimmed.strip_prefix("无法连接 GitHub Releases") {
-        let detail = rest.trim_start_matches([':', '：', ' ']);
-        return if detail.is_empty() {
-            "Unable to reach GitHub Releases.".to_string()
-        } else {
-            format!("Unable to reach GitHub Releases: {detail}")
-        };
-    }
-    if let Some(rest) = trimmed.strip_prefix("读取 GitHub 发行信息失败") {
-        let detail = rest.trim_start_matches([':', '：', ' ']);
-        return if detail.is_empty() {
-            "Failed to read GitHub release metadata.".to_string()
-        } else {
-            format!("Failed to read GitHub release metadata: {detail}")
-        };
-    }
-    if let Some(rest) = trimmed.strip_prefix("无法下载 GitHub 发行包") {
-        let detail = rest.trim_start_matches([':', '：', ' ']);
-        return if detail.is_empty() {
-            "Failed to download GitHub release package.".to_string()
-        } else {
-            format!("Failed to download GitHub release package: {detail}")
-        };
+    for (zh_prefix, en_prefix) in [
+        (
+            "无法连接 GitHub Releases",
+            "Unable to reach GitHub Releases",
+        ),
+        (
+            "读取 GitHub 发行信息失败",
+            "Failed to read GitHub release metadata",
+        ),
+        (
+            "无法下载 GitHub 发行包",
+            "Failed to download GitHub release package",
+        ),
+        (
+            "无法挂载下载的 macOS DMG 磁盘映像",
+            "Failed to mount downloaded macOS DMG disk image",
+        ),
+        (
+            "下载的 Preen.app 未通过 Info.plist 校验",
+            "Downloaded Preen.app failed Info.plist validation",
+        ),
+        (
+            "下载的 Preen.app 未通过 macOS 代码签名校验",
+            "Downloaded Preen.app failed macOS code-signature verification",
+        ),
+        (
+            "macOS 应用升级已取消或失败",
+            "macOS application upgrade was cancelled or failed",
+        ),
+        (
+            "无法请求 macOS 管理员授权（osascript）",
+            "Failed to request macOS Administrator authorization (osascript)",
+        ),
+        (
+            "无法启动 Windows MSI 退出后升级助手",
+            "Failed to launch Windows MSI post-exit upgrade helper",
+        ),
+        (
+            "无法启动新版 Preen 桌面进程",
+            "Failed to launch updated Preen desktop process",
+        ),
+        (
+            "无法启动新版桌面",
+            "Failed to launch updated Preen desktop process",
+        ),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(zh_prefix) {
+            let detail = rest.trim_start_matches([':', '：', ' ']);
+            return if detail.is_empty()
+                || detail
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            {
+                format!("{en_prefix}.")
+            } else {
+                format!("{en_prefix}: {detail}")
+            };
+        }
     }
 
     if trimmed
@@ -729,6 +821,14 @@ mod tests {
             "GitHub 暂时限制了更新查询，请稍后重试",
             "无法连接 GitHub Releases: dns error",
             "GitHub 更新查询返回 HTTP 503 Service Unavailable",
+            "当前未在 macOS .app 应用包内运行，请将 Preen.app 拖入「应用程序」目录后再升级",
+            "当前直接从只读磁盘映像（/Volumes）运行，请先将 Preen.app 拖入「应用程序」目录",
+            "无法挂载下载的 macOS DMG 磁盘映像: hdiutil attach failed",
+            "下载的 Preen.app 未通过 macOS 代码签名校验",
+            "macOS 应用升级已取消或失败：User canceled. (-128)",
+            "ZIP 发行包 CRC-32 完整性校验失败",
+            "下载的文件不是有效的 Windows MSI 安装包",
+            "无法启动 Windows MSI 退出后升级助手",
         ];
         for sample in samples {
             assert_eq!(localize_updater_message(sample, Language::ZhCn), sample);

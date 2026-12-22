@@ -24,7 +24,7 @@ use crate::{
     },
     i18n::Language,
     platform::{
-        PreenPaths, acquire_exclusive_file_lock, atomic_write_str, configure_hidden_process,
+        PreenPaths, acquire_exclusive_file_lock, configure_hidden_process,
         run_command_with_timeout, validate_safe_slug,
     },
 };
@@ -432,12 +432,11 @@ impl QuotaLedger {
         Ok(ledger)
     }
 
-    /// Saves `quota.json` atomically.
+    /// Saves `quota.json` atomically with `0o600` owner-only permissions on Unix.
     pub fn save(&self, paths: &PreenPaths) -> Result<()> {
-        paths.ensure_base_dirs()?;
         let mut json = serde_json::to_string_pretty(self).context("序列化 quota.json 失败")?;
         json.push('\n');
-        atomic_write_str(&paths.quota_json_path(), &json)
+        crate::platform::atomic_write_secret_str(&paths.quota_json_path(), &json)
     }
 
     /// Acquires an exclusive cross-process advisory file lock (`.preen-quota.lock`), loads the
@@ -446,7 +445,6 @@ impl QuotaLedger {
         paths: &PreenPaths,
         mutate_fn: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        paths.ensure_base_dirs()?;
         let _guard = acquire_exclusive_file_lock(&paths.quota_lock_path())?;
 
         let mut ledger = Self::load_or_default(paths)?;
@@ -835,11 +833,12 @@ pub fn resolve_role_route(
                     note = format!("供应商 `{pid}` 低额避让 (-25)");
                 } else if let (Some(reset_at), Some(pct)) = (pstate.reset_at, pstate.remaining_pct)
                 {
-                    // Burn-urgency bonus: rolling window resets within 60m with >60% quota left
+                    // Burn-urgency bonus (+12): rolling window resets within 60m with >=60% quota
+                    // left, enough to overtake an adjacent rank (+12 > 8 rank step)!
                     let mins_left = (reset_at - now).num_minutes();
                     if (1..=60).contains(&mins_left) && pct >= 60 {
-                        score_delta += 8;
-                        note = format!("窗口即将重置（余 {pct}% / {mins_left}m），优先消耗 (+8)");
+                        score_delta += 12;
+                        note = format!("窗口即将重置（余 {pct}% / {mins_left}m），优先消耗 (+12)");
                     }
                 }
             }
@@ -868,7 +867,26 @@ pub fn resolve_role_route(
                         .and_then(|m| models.get(m))
                         .map(|mc| mc.provider.as_str())
                 })
-                .map(ToOwned::to_owned);
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    // If neither `--provider` nor `--model` was pinned on this candidate, infer
+                    // from providers bound to `cand.agent` so provider-level 429 cooldown applies!
+                    let bound: Vec<&String> = providers
+                        .iter()
+                        .filter(|(_, p)| p.enabled && p.bound_agents.contains(&cand.agent))
+                        .map(|(id, _)| id)
+                        .collect();
+                    if bound.len() == 1
+                        || (!bound.is_empty()
+                            && bound.iter().all(|pid| {
+                                check_provider_and_model_health(Some(pid.as_str()), None).is_err()
+                            }))
+                    {
+                        Some(bound[0].clone())
+                    } else {
+                        None
+                    }
+                });
 
             match check_provider_and_model_health(inferred_prov.as_deref(), cand.model.as_deref()) {
                 Ok((delta, health_note)) => {
@@ -904,12 +922,8 @@ pub fn resolve_role_route(
         }
     }
 
-    if let Some(mut winner) = best {
-        winner.skipped_candidates = skipped;
-        return Ok(winner);
-    }
-
-    // 2. Dynamic scoring fallback across `[models]` tagged with `norm_role`
+    // Evaluate dynamic `[models]` pool in the same unified election so a healthy high-priority
+    // model (e.g. score 100) can supersede a severely depleted Phase-1 candidate (e.g. 120 - 25 = 95).
     for (model_id, mcfg) in models {
         if !mcfg.enabled
             || !mcfg
@@ -982,29 +996,49 @@ pub fn resolve_role_route(
         return Ok(winner);
     }
 
-    // 3. Last-resort installed CLI fallback so workflows never crash on unconfigured machines
-    for fallback_cli in [
+    // 3. Last-resort installed CLI fallback: prefer CLIs not actively bound to a cooled/exhausted
+    //    provider first, only falling back to any installed CLI when no uncooled CLI exists.
+    let fallback_order = [
         ManagedAgentId::ClaudeCode,
         ManagedAgentId::Codex,
         ManagedAgentId::Omp,
         ManagedAgentId::Antigravity,
         ManagedAgentId::OpenCode,
         ManagedAgentId::GeminiCli,
-    ] {
-        let (inst, bin) = is_agent_installed(fallback_cli);
-        if inst {
-            return Ok(ResolvedRoute {
-                role: norm_role,
-                agent: fallback_cli,
-                binary_path: bin,
-                provider: None,
-                model: None,
-                effective_score: 10,
-                fallback_used: true,
-                backend: routing.backend,
-                reason: "本机已安装 CLI 兜底匹配（尚未配置可用角色候选或全部处于冷却）".into(),
-                skipped_candidates: skipped,
-            });
+        ManagedAgentId::Pi,
+    ];
+    let is_cli_actively_cooled = |cli: ManagedAgentId| -> bool {
+        let bound: Vec<&String> = providers
+            .iter()
+            .filter(|(_, p)| p.enabled && p.bound_agents.contains(&cli))
+            .map(|(id, _)| id)
+            .collect();
+        !bound.is_empty()
+            && bound
+                .iter()
+                .all(|pid| check_provider_and_model_health(Some(pid.as_str()), None).is_err())
+    };
+
+    for allow_cooled in [false, true] {
+        for fallback_cli in fallback_order {
+            if !allow_cooled && is_cli_actively_cooled(fallback_cli) {
+                continue;
+            }
+            let (inst, bin) = is_agent_installed(fallback_cli);
+            if inst {
+                return Ok(ResolvedRoute {
+                    role: norm_role,
+                    agent: fallback_cli,
+                    binary_path: bin,
+                    provider: None,
+                    model: None,
+                    effective_score: if allow_cooled { 1 } else { 10 },
+                    fallback_used: true,
+                    backend: routing.backend,
+                    reason: "本机已安装 CLI 兜底匹配（尚未配置可用角色候选或全部处于冷却）".into(),
+                    skipped_candidates: skipped,
+                });
+            }
         }
     }
 

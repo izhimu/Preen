@@ -113,6 +113,17 @@ impl WorkflowStageKind {
     }
 }
 
+/// Deterministic conditional transition rule evaluated after a stage's exit gates pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowTransition {
+    /// Workspace-relative artifact file (supports `{{slug}}`) to inspect.
+    pub match_file: String,
+    /// Line pattern (`"COMPLEXITY: S"` or `"^COMPLEXITY:\\s*S$"`, supports `|` alternation).
+    pub match_pattern: String,
+    /// Target stage ID to jump to when `match_file` contains a matching line.
+    pub goto: String,
+}
+
 /// Single stage node in a Preen Stage DAG workflow (`~/.agents/workflows/<id>.toml`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowStage {
@@ -143,6 +154,12 @@ pub struct WorkflowStage {
     /// Target stage ID to jump back to when `check_command` fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_fail_goto: Option<String>,
+    /// Conditional forward/branch transitions evaluated in order after exit gates pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<WorkflowTransition>,
+    /// Optional unconditional next stage ID overriding linear `idx + 1` progression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_stage: Option<String>,
     #[serde(default = "default_max_retries")]
     pub max_retries: u8,
     /// Pause after stage completion until human approval (`preen flow approve`) is recorded.
@@ -182,6 +199,21 @@ impl WorkflowDefinition {
             for raw_out in &stage.outputs {
                 validate_workflow_artifact_template(&self.id, &stage.id, "outputs", raw_out)?;
             }
+            for tr in &stage.transitions {
+                validate_workflow_artifact_template(
+                    &self.id,
+                    &stage.id,
+                    "transitions.match_file",
+                    &tr.match_file,
+                )?;
+                if tr.match_pattern.trim().is_empty() {
+                    bail!(
+                        "工作流 `{}` 阶段 `{}` 的 `transitions.match_pattern` 不能为空",
+                        self.id,
+                        stage.id
+                    );
+                }
+            }
             if let Some(ref cmd) = stage.check_command
                 && cmd.contains("{{task}}")
             {
@@ -198,6 +230,19 @@ impl WorkflowDefinition {
             {
                 bail!("阶段 `{}` 的失败回跳目标 `{target}` 不存在", stage.id);
             }
+            if let Some(ref next_id) = stage.next_stage
+                && !seen.contains(next_id)
+            {
+                bail!(
+                    "阶段 `{}` 的 `next_stage` 目标 `{next_id}` 不存在",
+                    stage.id
+                );
+            }
+            for tr in &stage.transitions {
+                if !seen.contains(&tr.goto) {
+                    bail!("阶段 `{}` 的条件路由目标 `{}` 不存在", stage.id, tr.goto);
+                }
+            }
         }
         Ok(())
     }
@@ -209,28 +254,40 @@ impl WorkflowDefinition {
     }
 }
 
-/// Resolves the TOML file path on disk for `workflow_id`.
+/// Resolves the TOML file path on disk for `workflow_id`, strictly confining any custom `file`
+/// attribute inside `paths.workflows_store_dir()` to prevent path-traversal file reads/deletions.
 pub fn workflow_toml_path(
     paths: &PreenPaths,
     workflow_id: &str,
     reg_entry: Option<&WorkflowRegistryEntry>,
 ) -> PathBuf {
+    let store_dir = paths.workflows_store_dir();
     if let Some(custom_file) = reg_entry.and_then(|e| e.file.as_deref()) {
-        let p = Path::new(custom_file);
-        if p.is_absolute() {
-            return p.to_path_buf();
+        let trimmed = custom_file.trim();
+        let p = Path::new(trimmed);
+        let safe_rel = !trimmed.is_empty()
+            && !p.is_absolute()
+            && !trimmed.contains(['/', '\\'])
+            && trimmed.ends_with(".toml")
+            && !p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            });
+        if safe_rel {
+            return store_dir.join(trimmed);
         }
-        return paths.workflows_store_dir().join(custom_file);
     }
-    paths
-        .workflows_store_dir()
-        .join(format!("{workflow_id}.toml"))
+    store_dir.join(format!("{workflow_id}.toml"))
 }
 
 pub fn save_workflow_definition(paths: &PreenPaths, def: &WorkflowDefinition) -> Result<PathBuf> {
     def.validate()?;
-    paths.ensure_base_dirs()?;
-    let target = paths.workflows_store_dir().join(format!("{}.toml", def.id));
+    let store_dir = paths.workflows_store_dir();
+    fs::create_dir_all(&store_dir)
+        .with_context(|| format!("创建工作流目录失败：{}", store_dir.display()))?;
+    let target = store_dir.join(format!("{}.toml", def.id));
     let body = toml::to_string_pretty(def).context("序列化工作流 TOML 失败")?;
     atomic_write_str(&target, &body)?;
     Ok(target)
@@ -309,6 +366,8 @@ pub fn new_blank_workflow_definition(
             outputs: Vec::new(),
             check_command: None,
             on_fail_goto: None,
+            transitions: Vec::new(),
+            next_stage: None,
             max_retries: 3,
             require_approval: false,
             worktree_isolation: false,
@@ -378,6 +437,8 @@ pub fn delete_managed_workflow(
                     outputs: Vec::new(),
                     check_command: None,
                     on_fail_goto: None,
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 1,
                     require_approval: false,
                     worktree_isolation: false,
@@ -430,13 +491,25 @@ pub struct FlowRunState {
     pub slug: String,
     pub task: String,
     pub current_stage_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_stage_id: Option<String>,
     pub status: FlowRunStatus,
     pub approved_stages: BTreeSet<String>,
     pub retry_counts: BTreeMap<String, u8>,
+    /// SHA-256 hashes of finalized upstream stage outputs (e.g. `01-design.md`, `verify.sh`)
+    /// locked against downstream tampering or deletion by coding sub-agents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub locked_artifact_hashes: BTreeMap<String, String>,
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_gate_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActiveFlowRunSummary {
+    pub workspace_dir: PathBuf,
+    pub state: FlowRunState,
 }
 
 /// Structured deterministic instruction emitted by `preen flow status` / `preen flow next`
@@ -571,6 +644,209 @@ fn render_custom_bridge_command(
         .replace("{stage}", &quote_shell_arg(stage))
 }
 
+fn ensure_git_info_exclude_preen(workspace_dir: &Path) {
+    let mut cur = Some(workspace_dir);
+    let mut git_entry = None;
+    while let Some(p) = cur {
+        let candidate = p.join(".git");
+        if candidate.exists() {
+            git_entry = Some(candidate);
+            break;
+        }
+        cur = p.parent();
+    }
+    let Some(dot_git) = git_entry else {
+        return;
+    };
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if let Ok(raw) = fs::read_to_string(&dot_git)
+        && let Some(rel) = raw.trim().strip_prefix("gitdir:")
+    {
+        let target = PathBuf::from(rel.trim());
+        if target.is_absolute() {
+            target
+        } else {
+            dot_git.parent().map(|p| p.join(target)).unwrap_or(dot_git)
+        }
+    } else {
+        return;
+    };
+    // Only touch `info/exclude` inside an initialized Git repository (`HEAD` exists)
+    if !git_dir.join("HEAD").is_file() {
+        return;
+    }
+    let info_dir = git_dir.join("info");
+    let exclude_path = info_dir.join("exclude");
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing
+        .lines()
+        .any(|l| matches!(l.trim(), ".preen" | ".preen/" | "/.preen" | "/.preen/"))
+    {
+        return;
+    }
+    if fs::create_dir_all(&info_dir).is_ok() {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(".preen/\n");
+        let _ = atomic_write_str(&exclude_path, &updated);
+    }
+}
+
+pub(crate) fn record_active_flow_pointer_best_effort(
+    paths_opt: Option<&PreenPaths>,
+    workspace_dir: &Path,
+    slug: &str,
+    completed: bool,
+) {
+    let resolved;
+    let paths = match paths_opt {
+        Some(p) => p,
+        None => match PreenPaths::resolve() {
+            Ok(p) => {
+                resolved = p;
+                &resolved
+            }
+            Err(_) => return,
+        },
+    };
+    let idx_path = paths.data_dir.join("active_flows.json");
+    let ws_canon = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let key = format!("{}::{slug}", ws_canon.to_string_lossy());
+    let mut map: BTreeMap<String, (PathBuf, String)> = fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if completed {
+        map.remove(&key);
+    } else {
+        map.insert(key, (ws_canon, slug.to_string()));
+    }
+    map.retain(|_, (ws, s)| flow_run_state_path(ws, s).is_file());
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = atomic_write_str(&idx_path, &json);
+    }
+}
+
+/// Lists active (non-completed) workflow runs discovered from `active_flows.json`, the current
+/// working directory, and any configured `ProjectWorkspace` skill sources for GUI inspection/approval.
+pub fn list_active_flow_runs(
+    paths: &PreenPaths,
+    extra_workspaces: &[PathBuf],
+) -> Vec<ActiveFlowRunSummary> {
+    let mut candidates: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    let idx_path = paths.data_dir.join("active_flows.json");
+    if let Ok(raw) = fs::read_to_string(&idx_path)
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, (PathBuf, String)>>(&raw)
+    {
+        for (_, pair) in map {
+            candidates.insert(pair);
+        }
+    }
+    let mut scan_roots: Vec<PathBuf> = extra_workspaces.to_vec();
+    if let Ok(cwd) = std::env::current_dir() {
+        scan_roots.push(cwd);
+    }
+    for root in scan_roots {
+        let flow_root = root.join(".preen").join("flow");
+        if let Ok(rd) = fs::read_dir(&flow_root) {
+            for entry in rd.flatten() {
+                if let Some(slug) = entry.file_name().to_str()
+                    && validate_safe_slug(slug).is_ok()
+                    && entry.path().join("state.json").is_file()
+                {
+                    let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                    candidates.insert((canon, slug.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (ws, slug) in candidates {
+        if let Ok(state) = load_flow_run_state(&ws, &slug)
+            && state.status != FlowRunStatus::Completed
+        {
+            out.push(ActiveFlowRunSummary {
+                workspace_dir: ws,
+                state,
+            });
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.state.updated_at));
+    out
+}
+
+fn resolve_state_stage_index(def: &WorkflowDefinition, state: &FlowRunState) -> usize {
+    if let Some(ref sid) = state.current_stage_id
+        && let Some(pos) = def.stages.iter().position(|s| &s.id == sid)
+    {
+        return pos;
+    }
+    state.current_stage_index
+}
+
+fn compute_file_sha256_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn matches_single_transition_clause(line: &str, clause: &str) -> bool {
+    let mut pat = clause.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    let anchored_start = pat.starts_with('^');
+    let anchored_end = pat.ends_with('$');
+    if anchored_start {
+        pat = &pat[1..];
+    }
+    if anchored_end && !pat.is_empty() {
+        pat = &pat[..pat.len() - 1];
+    }
+    // Normalize common regex whitespace escapes (`\s*`, `\s+`, `[[:space:]]*`) for clean matching
+    let norm_pat: String = pat
+        .replace("[[:space:]]*", " ")
+        .replace("[[:space:]]+", " ")
+        .replace("\\s*", " ")
+        .replace("\\s+", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let norm_line: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if anchored_start && anchored_end {
+        norm_line == norm_pat
+    } else if anchored_start {
+        norm_line.starts_with(&norm_pat)
+    } else if anchored_end {
+        norm_line.ends_with(&norm_pat)
+    } else {
+        norm_line == norm_pat || line.contains(pat)
+    }
+}
+
+pub fn matches_transition_pattern(content: &str, pattern: &str) -> bool {
+    let clauses: Vec<&str> = pattern
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clauses.is_empty() {
+        return false;
+    }
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && clauses
+                .iter()
+                .any(|c| matches_single_transition_clause(trimmed, c))
+    })
+}
+
 /// Initializes a new deterministic workflow run at `<workspace_dir>/.preen/flow/<slug>/state.json`.
 #[allow(clippy::too_many_arguments)]
 pub fn start_workflow_run(
@@ -586,21 +862,41 @@ pub fn start_workflow_run(
 ) -> Result<FlowStepDispatch> {
     validate_safe_slug(slug)?;
     def.validate()?;
+    ensure_git_info_exclude_preen(workspace_dir);
     let _guard = acquire_exclusive_file_lock(&flow_run_lock_path(workspace_dir, slug))?;
+
+    // Purge any stale `.preen/flow/<slug>/` stage artifacts from a previous run of the same slug
+    // so a restarted slug cannot bypass gates using leftover files!
+    let run_dir = workspace_dir.join(".preen").join("flow").join(slug);
+    if let Ok(rd) = fs::read_dir(&run_dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if name == ".state.lock" || name == "state.json" {
+                continue;
+            }
+            let _ = remove_entry_no_follow(&entry.path());
+        }
+    }
+
     let now = Utc::now();
+    let first_stage_id = def.stages.first().map(|s| s.id.clone());
     let state = FlowRunState {
         workflow_id: def.id.clone(),
         slug: slug.to_string(),
         task: task.trim().to_string(),
         current_stage_index: 0,
+        current_stage_id: first_stage_id,
         status: FlowRunStatus::Running,
         approved_stages: BTreeSet::new(),
         retry_counts: BTreeMap::new(),
+        locked_artifact_hashes: BTreeMap::new(),
         started_at: now,
         updated_at: now,
         last_gate_error: None,
     };
     save_flow_run_state_unlocked(workspace_dir, &state)?;
+    record_active_flow_pointer_best_effort(None, workspace_dir, slug, false);
     build_stage_dispatch(
         workspace_dir,
         def,
@@ -643,6 +939,9 @@ pub fn approve_current_stage(workspace_dir: &Path, slug: &str) -> Result<FlowRun
     state
         .approved_stages
         .insert(format!("idx:{}", state.current_stage_index));
+    if let Some(ref sid) = state.current_stage_id {
+        state.approved_stages.insert(format!("id:{sid}"));
+    }
     if state.status == FlowRunStatus::AwaitingApproval {
         state.status = FlowRunStatus::Running;
     }
@@ -650,6 +949,66 @@ pub fn approve_current_stage(workspace_dir: &Path, slug: &str) -> Result<FlowRun
     state.updated_at = Utc::now();
     save_flow_run_state_unlocked(workspace_dir, &state)?;
     Ok(state)
+}
+
+/// Validated human approval used by `preen flow approve` and Preen Desktop GUI: rejects pre-approval
+/// before required stage outputs exist and rejects stages without `require_approval = true`.
+pub fn approve_current_stage_checked(
+    workspace_dir: &Path,
+    def: &WorkflowDefinition,
+    slug: &str,
+) -> Result<FlowRunState> {
+    validate_safe_slug(slug)?;
+    def.validate()?;
+    let _guard = acquire_exclusive_file_lock(&flow_run_lock_path(workspace_dir, slug))?;
+    let mut state = load_flow_run_state(workspace_dir, slug)?;
+    let idx = resolve_state_stage_index(def, &state);
+    let cur_stage = def
+        .stages
+        .get(idx)
+        .with_context(|| format!("工作流 `{}` 当前阶段索引越界", def.id))?;
+    if !cur_stage.require_approval {
+        bail!(
+            "当前阶段 `{}` ({}) 未设置人工审批门禁（无需运行 `approve`）",
+            cur_stage.id,
+            cur_stage.title
+        );
+    }
+    let effective_root = active_managed_worktree_dir(workspace_dir, slug)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| workspace_dir.to_path_buf());
+    let ws_canon = fs::canonicalize(&effective_root).unwrap_or(effective_root.clone());
+    for raw_out in &cur_stage.outputs {
+        let rel = render_safe_slug_vars(raw_out, &state.slug);
+        let rel_path = ensure_safe_workspace_rel_path(&rel)?;
+        let full = effective_root.join(&rel_path);
+        let within = fs::canonicalize(&full)
+            .map(|c| c.starts_with(&ws_canon))
+            .unwrap_or(false);
+        let ok = within && fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if !ok {
+            bail!(
+                "无法提前批准阶段 `{}`：必需产物文件尚未生成或为空 `{rel}`",
+                cur_stage.id
+            );
+        }
+    }
+    state.current_stage_index = idx;
+    state.current_stage_id = Some(cur_stage.id.clone());
+    state.approved_stages.insert(format!("idx:{idx}"));
+    state.approved_stages.insert(format!("id:{}", cur_stage.id));
+    if state.status == FlowRunStatus::AwaitingApproval {
+        state.status = FlowRunStatus::Running;
+    }
+    state.last_gate_error = None;
+    state.updated_at = Utc::now();
+    save_flow_run_state_unlocked(workspace_dir, &state)?;
+    Ok(state)
+}
+
+fn active_managed_worktree_dir(workspace_dir: &Path, slug: &str) -> Option<PathBuf> {
+    let p = workspace_dir.join(".preen").join("worktrees").join(slug);
+    p.join(".git").exists().then_some(p)
 }
 
 /// Enforces current stage exit gates (required output files non-empty, human approval, and
@@ -684,9 +1043,12 @@ pub fn advance_workflow_run(
         );
     }
 
-    let Some(cur_stage) = def.stages.get(state.current_stage_index) else {
+    let cur_idx = resolve_state_stage_index(def, &state);
+    state.current_stage_index = cur_idx;
+    let Some(cur_stage) = def.stages.get(cur_idx) else {
         state.status = FlowRunStatus::Completed;
         save_flow_run_state_unlocked(workspace_dir, &state)?;
+        record_active_flow_pointer_best_effort(Some(paths), workspace_dir, slug, true);
         return build_stage_dispatch(
             workspace_dir,
             def,
@@ -698,15 +1060,101 @@ pub fn advance_workflow_run(
             inventory,
         );
     };
+    state.current_stage_id = Some(cur_stage.id.clone());
 
-    // Gate 1: Verify all declared `outputs` exist strictly inside `workspace_dir` and are non-empty
-    let ws_canon = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let effective_root = active_managed_worktree_dir(workspace_dir, &state.slug)
+        .unwrap_or_else(|| workspace_dir.to_path_buf());
+    let ws_canon =
+        fs::canonicalize(&effective_root).unwrap_or_else(|_| effective_root.to_path_buf());
+
+    // Gate 0: Verify required `inputs` exist, are non-empty, and any locked upstream contract
+    // artifacts (such as `01-design.md`, `02-plan.md`, `verify.sh`) have not been deleted or
+    // tampered with by a coding sub-agent!
+    let cur_rendered_outputs: BTreeSet<String> = cur_stage
+        .outputs
+        .iter()
+        .map(|o| render_safe_slug_vars(o, &state.slug))
+        .collect();
+    for raw_in in &cur_stage.inputs {
+        let rel = render_safe_slug_vars(raw_in, &state.slug);
+        let rel_path = ensure_safe_workspace_rel_path(&rel)?;
+        let full = if effective_root.join(&rel_path).exists() {
+            effective_root.join(&rel_path)
+        } else {
+            workspace_dir.join(&rel_path)
+        };
+        if !fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let msg = format!(
+                "阶段 `{}` 前置输入缺失：必需上游文件不存在或为空 `{rel}`",
+                cur_stage.id
+            );
+            state.status = FlowRunStatus::BlockedGate;
+            state.last_gate_error = Some(msg.clone());
+            state.updated_at = Utc::now();
+            save_flow_run_state_unlocked(workspace_dir, &state)?;
+            let mut disp = build_stage_dispatch(
+                workspace_dir,
+                def,
+                &state,
+                providers,
+                models,
+                routing,
+                quota,
+                inventory,
+            )?;
+            disp.blocker = Some(msg);
+            return Ok(disp);
+        }
+    }
+    for (locked_rel, locked_hash) in &state.locked_artifact_hashes {
+        if cur_rendered_outputs.contains(locked_rel) {
+            continue;
+        }
+        let Ok(rel_path) = ensure_safe_workspace_rel_path(locked_rel) else {
+            continue;
+        };
+        let check_path = if effective_root.join(&rel_path).exists() {
+            effective_root.join(&rel_path)
+        } else {
+            workspace_dir.join(&rel_path)
+        };
+        let actual_hash = compute_file_sha256_hex(&check_path);
+        if actual_hash.as_deref() != Some(locked_hash.as_str()) {
+            let msg = format!(
+                "安全门禁拦截：检测到上游锁定契约产物 `{locked_rel}` 被删改（严禁在下游阶段删除或篡改设计规格/测试门禁脚本）"
+            );
+            state.status = FlowRunStatus::BlockedGate;
+            state.last_gate_error = Some(msg.clone());
+            state.updated_at = Utc::now();
+            save_flow_run_state_unlocked(workspace_dir, &state)?;
+            let mut disp = build_stage_dispatch(
+                workspace_dir,
+                def,
+                &state,
+                providers,
+                models,
+                routing,
+                quota,
+                inventory,
+            )?;
+            disp.blocker = Some(msg);
+            return Ok(disp);
+        }
+    }
+
+    // Gate 1: Verify all declared `outputs` exist strictly inside `effective_root` (or `workspace_dir`) and are non-empty
+    let orig_ws_canon =
+        fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     for raw_out in &cur_stage.outputs {
         let rel = render_safe_slug_vars(raw_out, &state.slug);
         let rel_path = ensure_safe_workspace_rel_path(&rel)?;
-        let full = workspace_dir.join(&rel_path);
+        let full = if effective_root.join(&rel_path).exists() {
+            effective_root.join(&rel_path)
+        } else {
+            workspace_dir.join(&rel_path)
+        };
         let within_workspace = fs::canonicalize(&full)
-            .map(|c| c.starts_with(&ws_canon))
+            .map(|c| c.starts_with(&ws_canon) || c.starts_with(&orig_ws_canon))
             .unwrap_or(false);
         let ok = within_workspace && fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() > 0);
         if !ok {
@@ -744,7 +1192,7 @@ pub fn advance_workflow_run(
         let rendered_cmd = render_safe_slug_vars(check_cmd, &state.slug);
         let (passed, combined_out) = run_gate_shell_command(
             paths,
-            workspace_dir,
+            &effective_root,
             &rendered_cmd,
             &state.slug,
             &state.task,
@@ -761,16 +1209,46 @@ pub fn advance_workflow_run(
                 && cur_try <= cur_stage.max_retries
                 && let Some(target_idx) = def.stages.iter().position(|s| &s.id == rollback_id)
             {
+                // Archive & clear stale outputs and approvals across `[target_idx..=cur_idx]` so
+                // round N+1 can never falsely coast past Gate 1/2/3 on round N's stale artifacts,
+                // while preserving `<output>.attempt-<cur_try>` for the coding agent to read!
+                let lo = target_idx.min(cur_idx);
+                let hi = target_idx.max(cur_idx);
+                for k in lo..=hi {
+                    if let Some(st) = def.stages.get(k) {
+                        state.approved_stages.remove(&format!("idx:{k}"));
+                        state.approved_stages.remove(&format!("id:{}", st.id));
+                        for raw_out in &st.outputs {
+                            let rel = render_safe_slug_vars(raw_out, &state.slug);
+                            state.locked_artifact_hashes.remove(&rel);
+                            if let Ok(rel_path) = ensure_safe_workspace_rel_path(&rel) {
+                                for root in [&effective_root, workspace_dir] {
+                                    let full = root.join(&rel_path);
+                                    if full.is_file() {
+                                        let archive = PathBuf::from(format!(
+                                            "{}.attempt-{cur_try}",
+                                            full.display()
+                                        ));
+                                        let _ = fs::rename(&full, &archive);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let msg = format!(
-                    "测试门禁 `{rendered_cmd}` 未通过（第 {cur_try}/{} 次），已自动打回阶段 `{rollback_id}` 修复：{}",
+                    "测试门禁 `{rendered_cmd}` 未通过（第 {cur_try}/{} 次），旧产物已归档为 `.attempt-{cur_try}`，已自动打回阶段 `{rollback_id}` 修复：{}",
                     cur_stage.max_retries,
                     truncate_tail(&combined_out, 320)
                 );
                 state.current_stage_index = target_idx;
+                state.current_stage_id = Some(def.stages[target_idx].id.clone());
                 state.status = FlowRunStatus::Running;
                 state.last_gate_error = Some(msg.clone());
                 state.updated_at = Utc::now();
                 save_flow_run_state_unlocked(workspace_dir, &state)?;
+                record_active_flow_pointer_best_effort(Some(paths), workspace_dir, slug, false);
                 let mut disp = build_stage_dispatch(
                     workspace_dir,
                     def,
@@ -811,16 +1289,20 @@ pub fn advance_workflow_run(
     }
 
     // Gate 3: Human Approval Lock (`require_approval = true`)
-    let approval_key = format!("idx:{}", state.current_stage_index);
-    if cur_stage.require_approval && !state.approved_stages.contains(&approval_key) {
+    let approval_key_idx = format!("idx:{cur_idx}");
+    let approval_key_id = format!("id:{}", cur_stage.id);
+    let is_approved = state.approved_stages.contains(&approval_key_idx)
+        || state.approved_stages.contains(&approval_key_id);
+    if cur_stage.require_approval && !is_approved {
         let msg = format!(
-            "阶段 `{}` ({}) 产物已就绪，等待人工确认（运行 `preen flow approve {}` 解锁下一阶段）",
+            "阶段 `{}` ({}) 产物已就绪，等待人工确认（严禁 AI 自行调用审批命令；请提示用户在独立终端运行 `preen flow approve {}` 或在 Preen 桌面端点击批准）",
             cur_stage.id, cur_stage.title, state.slug
         );
         state.status = FlowRunStatus::AwaitingApproval;
         state.last_gate_error = Some(msg.clone());
         state.updated_at = Utc::now();
         save_flow_run_state_unlocked(workspace_dir, &state)?;
+        record_active_flow_pointer_best_effort(Some(paths), workspace_dir, slug, false);
         let mut disp = build_stage_dispatch(
             workspace_dir,
             def,
@@ -835,16 +1317,68 @@ pub fn advance_workflow_run(
         return Ok(disp);
     }
 
-    // All gates passed! Advance to next stage or mark Completed.
-    if state.current_stage_index + 1 >= def.stages.len() {
+    // Lock SHA-256 hashes of all outputs finalized by this stage so downstream stages cannot
+    // tamper with or delete approved specs, plans, or verification scripts!
+    for raw_out in &cur_stage.outputs {
+        let rel = render_safe_slug_vars(raw_out, &state.slug);
+        if let Ok(rel_path) = ensure_safe_workspace_rel_path(&rel) {
+            let full = if effective_root.join(&rel_path).is_file() {
+                effective_root.join(&rel_path)
+            } else {
+                workspace_dir.join(&rel_path)
+            };
+            if let Some(hash) = compute_file_sha256_hex(&full) {
+                state.locked_artifact_hashes.insert(rel, hash);
+            }
+        }
+    }
+
+    // Determine next stage via conditional `transitions`, optional `next_stage`, or linear `cur_idx + 1`!
+    let mut matched_target_idx: Option<usize> = None;
+    for tr in &cur_stage.transitions {
+        let rel = render_safe_slug_vars(&tr.match_file, &state.slug);
+        if let Ok(rel_path) = ensure_safe_workspace_rel_path(&rel) {
+            let full = if effective_root.join(&rel_path).is_file() {
+                effective_root.join(&rel_path)
+            } else {
+                workspace_dir.join(&rel_path)
+            };
+            if let Ok(content) = fs::read_to_string(&full)
+                && matches_transition_pattern(&content, &tr.match_pattern)
+                && let Some(pos) = def.stages.iter().position(|s| s.id == tr.goto)
+            {
+                matched_target_idx = Some(pos);
+                break;
+            }
+        }
+    }
+    if matched_target_idx.is_none()
+        && let Some(ref next_id) = cur_stage.next_stage
+    {
+        matched_target_idx = def.stages.iter().position(|s| &s.id == next_id);
+    }
+
+    if let Some(next_idx) = matched_target_idx {
+        state.current_stage_index = next_idx;
+        state.current_stage_id = Some(def.stages[next_idx].id.clone());
+        state.status = FlowRunStatus::Running;
+    } else if cur_idx + 1 >= def.stages.len() {
         state.status = FlowRunStatus::Completed;
     } else {
-        state.current_stage_index += 1;
+        let next_idx = cur_idx + 1;
+        state.current_stage_index = next_idx;
+        state.current_stage_id = Some(def.stages[next_idx].id.clone());
         state.status = FlowRunStatus::Running;
     }
     state.last_gate_error = None;
     state.updated_at = Utc::now();
     save_flow_run_state_unlocked(workspace_dir, &state)?;
+    record_active_flow_pointer_best_effort(
+        Some(paths),
+        workspace_dir,
+        slug,
+        state.status == FlowRunStatus::Completed,
+    );
 
     build_stage_dispatch(
         workspace_dir,
@@ -870,9 +1404,7 @@ pub fn build_stage_dispatch(
     inventory: &AgentInventorySnapshot,
 ) -> Result<FlowStepDispatch> {
     let total_stages = def.stages.len();
-    let idx = state
-        .current_stage_index
-        .min(total_stages.saturating_sub(1));
+    let idx = resolve_state_stage_index(def, state).min(total_stages.saturating_sub(1));
     let stage = &def.stages[idx];
 
     let rendered_instruction =
@@ -888,6 +1420,7 @@ pub fn build_stage_dispatch(
         .map(|s| render_safe_slug_vars(s, &state.slug))
         .collect();
 
+    let mut route_resolution_err: Option<String> = None;
     let resolved_route = if state.status == FlowRunStatus::Completed {
         None
     } else if let Some(pinned) = stage.pinned_agent {
@@ -907,7 +1440,7 @@ pub fn build_stage_dispatch(
             skipped_candidates: Vec::new(),
         })
     } else if let Some(ref role_name) = stage.role {
-        resolve_role_route(
+        match resolve_role_route(
             role_name,
             providers,
             models,
@@ -915,8 +1448,13 @@ pub fn build_stage_dispatch(
             quota,
             inventory,
             Utc::now(),
-        )
-        .ok()
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                route_resolution_err = Some(e.to_string());
+                None
+            }
+        }
     } else {
         None
     };
@@ -976,7 +1514,7 @@ pub fn build_stage_dispatch(
         worktree_isolation: stage.worktree_isolation,
         headless_cli_preview,
         bridge_command_preview,
-        blocker: state.last_gate_error.clone(),
+        blocker: state.last_gate_error.clone().or(route_resolution_err),
     })
 }
 
@@ -1129,6 +1667,126 @@ fn is_inside_git_worktree(dir: &Path) -> bool {
     false
 }
 
+fn is_real_git_repo_with_head(dir: &Path) -> bool {
+    if !is_inside_git_worktree(dir) {
+        return false;
+    }
+    let mut cmd = Command::new("git");
+    configure_hidden_process(&mut cmd);
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
+fn ensure_managed_flow_worktree(workspace_dir: &Path, slug: &str) -> Result<PathBuf> {
+    validate_safe_slug(slug)?;
+    let wt_dir = workspace_dir.join(".preen").join("worktrees").join(slug);
+    if !wt_dir.join(".git").exists() {
+        if let Some(parent) = wt_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let branch = format!("preen/flow-{slug}");
+        let mut cmd = Command::new("git");
+        configure_hidden_process(&mut cmd);
+        cmd.arg("-C")
+            .arg(workspace_dir)
+            .args(["worktree", "add", "-B", &branch])
+            .arg(&wt_dir)
+            .arg("HEAD")
+            .stdin(Stdio::null());
+        let out = cmd.output().context("创建受管 Git worktree 失败")?;
+        if !out.status.success() {
+            bail!(
+                "创建受管 Git worktree 失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    let src_flow_dir = workspace_dir.join(".preen").join("flow").join(slug);
+    let dst_flow_dir = wt_dir.join(".preen").join("flow").join(slug);
+    if src_flow_dir.is_dir() {
+        fs::create_dir_all(&dst_flow_dir)?;
+        if let Ok(rd) = fs::read_dir(&src_flow_dir) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name();
+                if fname == ".state.lock" {
+                    continue;
+                }
+                if entry.path().is_file() {
+                    let _ = fs::copy(entry.path(), dst_flow_dir.join(fname));
+                }
+            }
+        }
+    }
+    Ok(wt_dir)
+}
+
+fn sync_flow_artifacts_from_worktree(workspace_dir: &Path, wt_dir: &Path, slug: &str) {
+    let wt_flow = wt_dir.join(".preen").join("flow").join(slug);
+    let ws_flow = workspace_dir.join(".preen").join("flow").join(slug);
+    if !wt_flow.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(&ws_flow);
+    if let Ok(rd) = fs::read_dir(&wt_flow) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            if fname == ".state.lock" || fname == "state.json" {
+                continue;
+            }
+            if entry.path().is_file() {
+                let _ = fs::copy(entry.path(), ws_flow.join(fname));
+            }
+        }
+    }
+}
+
+fn is_genuine_rate_limit_error(stderr: &str, stdout: &str) -> bool {
+    let err_lower = stderr.to_ascii_lowercase();
+    let out_lower = stdout.to_ascii_lowercase();
+    for hay in [&err_lower, &out_lower] {
+        if hay.contains("rate_limit")
+            || hay.contains("rate limit")
+            || hay.contains("ratelimit")
+            || hay.contains("too many requests")
+            || hay.contains("quota exceeded")
+            || hay.contains("insufficient_quota")
+            || hay.contains("resource_exhausted")
+            || hay.contains("http 429")
+            || hay.contains("status 429")
+            || hay.contains("status: 429")
+            || hay.contains("status=429")
+            || hay.contains("error 429")
+            || hay.contains("code 429")
+            || hay.contains("code: 429")
+        {
+            return true;
+        }
+    }
+    if let Some(pos) = err_lower.find("429") {
+        let prev_char = err_lower[..pos].chars().next_back();
+        let after = &err_lower[pos + 3..];
+        let looks_like_line_or_count = prev_char == Some(':')
+            || prev_char.is_some_and(|c| c.is_ascii_alphanumeric())
+            || after.starts_with(':')
+            || after.starts_with(" passed")
+            || after.starts_with(" test")
+            || after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if !looks_like_line_or_count {
+            return true;
+        }
+    }
+    false
+}
+
 /// Formats the exact verified headless CLI invocation for supported local CLI coding agents
 /// (`omp -p`, `codex exec`, `agy -p`, `claude -p`, `gemini -p`, `opencode run`).
 pub fn format_headless_cli_command(
@@ -1166,12 +1824,18 @@ pub fn format_headless_cli_command(
             None => format!("agy -p {:?}", short_prompt),
         },
         ManagedAgentId::ClaudeCode => match model {
-            Some(m) => format!("claude -p --model {m} {:?}", short_prompt),
-            None => format!("claude -p {:?}", short_prompt),
+            Some(m) => format!(
+                "claude -p --permission-mode acceptEdits --model {m} {:?}",
+                short_prompt
+            ),
+            None => format!("claude -p --permission-mode acceptEdits {:?}", short_prompt),
         },
         ManagedAgentId::GeminiCli => match model {
-            Some(m) => format!("gemini -p -m {m} {:?}", short_prompt),
-            None => format!("gemini -p {:?}", short_prompt),
+            Some(m) => format!(
+                "gemini -p --approval-mode auto_edit -m {m} {:?}",
+                short_prompt
+            ),
+            None => format!("gemini -p --approval-mode auto_edit {:?}", short_prompt),
         },
         ManagedAgentId::OpenCode => match model {
             Some(m) => format!("opencode run -m {m} {:?}", short_prompt),
@@ -1205,6 +1869,28 @@ pub fn execute_current_stage_headless(
             dispatch.stage_id
         );
     };
+
+    // Enforce required `inputs` existence before launching a headless CLI subprocess!
+    for req_in in &dispatch.required_inputs {
+        let rel_path = ensure_safe_workspace_rel_path(req_in)?;
+        let candidate = active_managed_worktree_dir(workspace_dir, &dispatch.slug)
+            .map(|wt| wt.join(&rel_path))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| workspace_dir.join(&rel_path));
+        if !fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            bail!(
+                "无法执行阶段 `{}`：前置必需输入文件不存在或为空 `{req_in}`",
+                dispatch.stage_id
+            );
+        }
+    }
+
+    let managed_wt = if dispatch.worktree_isolation && is_real_git_repo_with_head(workspace_dir) {
+        Some(ensure_managed_flow_worktree(workspace_dir, &dispatch.slug)?)
+    } else {
+        active_managed_worktree_dir(workspace_dir, &dispatch.slug)
+    };
+    let exec_cwd: &Path = managed_wt.as_deref().unwrap_or(workspace_dir);
 
     let full_prompt = format!(
         "[Preen Workflow `{}` · Stage `{}` ({})]\nRequired Inputs: {}\nExpected Outputs: {}\n\nInstruction:\n{}",
@@ -1242,7 +1928,7 @@ pub fn execute_current_stage_headless(
     };
     let model_str = route.model.as_deref().unwrap_or("");
     let prompt_file_str = prompt_file.to_string_lossy().into_owned();
-    let cwd_str = workspace_dir.to_string_lossy().into_owned();
+    let cwd_str = exec_cwd.to_string_lossy().into_owned();
 
     let mut cmd = if dispatch.backend == WorkflowBackendKind::CustomBridge
         && let Some(tpl) = bridge_template
@@ -1267,7 +1953,7 @@ pub fn execute_current_stage_headless(
             u.arg("-c").arg(rendered);
             u
         };
-        c.current_dir(workspace_dir)
+        c.current_dir(exec_cwd)
             .env("PREEN_FLOW_AGENT", route.agent.as_str())
             .env("PREEN_FLOW_MODEL", model_str)
             .env("PREEN_FLOW_PROMPT_FILE", &prompt_file_str)
@@ -1298,7 +1984,7 @@ pub fn execute_current_stage_headless(
             full_prompt.clone()
         };
         let mut c = Command::new(&bin);
-        c.current_dir(workspace_dir);
+        c.current_dir(exec_cwd);
         match route.agent {
             ManagedAgentId::Omp => {
                 c.arg("-p");
@@ -1315,20 +2001,17 @@ pub fn execute_current_stage_headless(
                 c.arg(&cli_prompt);
             }
             ManagedAgentId::Codex => {
-                // Non-destructively ensure `[projects."<workspace_dir>"].trust_level = "trusted"`
-                // in `~/.codex/config.toml` when missing (never overrides explicit `untrusted`),
-                // then probe `codex exec --help` so modern (`0.178+`) and older `codex-cli`
-                // binaries each receive supported non-interactive flags.
                 let _ = crate::adapters::codex::CodexAdapter::ensure_project_trusted_if_configured(
-                    paths,
-                    workspace_dir,
-                    10,
+                    paths, exec_cwd, 10,
                 );
                 let caps = CodexExecCapabilities::probe(paths, &bin);
-                let in_git = is_inside_git_worktree(workspace_dir);
+                let in_git = is_inside_git_worktree(exec_cwd);
+                // When Preen already placed `exec_cwd` inside `.preen/worktrees/<slug>`, avoid
+                // asking Codex to spawn a second detached `~/.codex/worktrees` directory!
+                let pass_codex_wt = dispatch.worktree_isolation && managed_wt.is_none();
                 let exec_args = caps.build_exec_args(
                     route.model.as_deref(),
-                    dispatch.worktree_isolation,
+                    pass_codex_wt,
                     in_git,
                     &cli_prompt,
                 );
@@ -1342,14 +2025,14 @@ pub fn execute_current_stage_headless(
                 c.arg(&cli_prompt);
             }
             ManagedAgentId::ClaudeCode => {
-                c.arg("-p");
+                c.args(["-p", "--permission-mode", "acceptEdits"]);
                 if let Some(ref m) = route.model {
                     c.arg("--model").arg(m);
                 }
                 c.arg(&cli_prompt);
             }
             ManagedAgentId::GeminiCli => {
-                c.arg("-p");
+                c.args(["-p", "--approval-mode", "auto_edit"]);
                 if let Some(ref m) = route.model {
                     c.arg("-m").arg(m);
                 }
@@ -1380,17 +2063,16 @@ pub fn execute_current_stage_headless(
     )
     .with_context(|| format!("调起执行器 `{}` 失败", route.agent.display_name()))?;
 
+    if let Some(ref wt) = managed_wt {
+        sync_flow_artifacts_from_worktree(workspace_dir, wt, &dispatch.slug);
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
 
     if !output.status.success() {
-        // Automatic 429 / Rate-Limit self-healing cooldown report!
-        if combined_lower.contains("429")
-            || combined_lower.contains("rate_limit")
-            || combined_lower.contains("rate limit")
-            || combined_lower.contains("quota exceeded")
-        {
+        // Automatic 429 / Rate-Limit self-healing cooldown report (ignores `:429` line numbers / `429 passed`)!
+        if is_genuine_rate_limit_error(&stderr, &stdout) {
             let _ = QuotaLedger::update_locked(paths, |q| {
                 let dur = chrono::Duration::minutes(30);
                 if let Some(ref mid) = route.model {
@@ -1513,7 +2195,39 @@ pub struct CompiledWorkflowArtifact {
 /// - Trae -> `~/.trae/commands/flow-<id>.md`
 /// - Cursor -> `~/.cursor/commands/flow-<id>.md`
 /// - Claude Code / Codex / Antigravity / VS Code Copilot (default hybrid/bridge) -> manual-invoke
-///   `SKILL.md` (`user-invocable: true`, `disable-model-invocation: true`) in the agent's `skills/flow-<id>/SKILL.md`!
+///   `SKILL.md` (`user-invocable: true`) in the agent's `skills/flow-<id>/SKILL.md`!
+///
+/// Pure zero-allocation format label lookup used by GUI render loops without compiling full scripts.
+pub const fn workflow_target_format_label(
+    agent: AgentId,
+    backend: WorkflowBackendKind,
+) -> &'static str {
+    if matches!(backend, WorkflowBackendKind::HostNative) {
+        if matches!(agent, AgentId::ClaudeCode) {
+            return "Claude Dynamic Workflow (.js)";
+        }
+        if matches!(agent, AgentId::Kiro) {
+            return "Kiro Declarative DAG (.workflow.yaml)";
+        }
+    }
+    match agent {
+        AgentId::GeminiCli => "Gemini CLI Command (.toml)",
+        AgentId::OpenCode => "OpenCode Command (.md)",
+        AgentId::Omp => "OMP Prompt Template (.md)",
+        AgentId::Pi => "Pi Prompt Template (.md)",
+        AgentId::Windsurf => "Windsurf Global Workflow (.md)",
+        AgentId::Cline => "Cline Workflow (.md)",
+        AgentId::RooCode => "Roo Slash Command (.md)",
+        AgentId::Trae => "Trae Command (.md)",
+        AgentId::Cursor => "Cursor Command (.md)",
+        AgentId::Antigravity => "Antigravity Workflow Skill (SKILL.md)",
+        AgentId::ClaudeCode | AgentId::Codex | AgentId::VsCodeCopilot | AgentId::Kiro => {
+            "Manual Workflow Skill (SKILL.md)"
+        }
+        AgentId::ClaudeDesktop | AgentId::Zed => "Unsupported (MCP Only)",
+    }
+}
+
 pub fn compile_workflow_for_agent(
     paths: &PreenPaths,
     def: &WorkflowDefinition,
@@ -1663,8 +2377,8 @@ pub fn compile_workflow_for_agent(
             let target = skills_root.join(&trigger_slug).join("SKILL.md");
             Ok(CompiledWorkflowArtifact {
                 target_path: target,
-                format_label: "Manual Workflow Skill (SKILL.md)",
-                content: render_manual_workflow_skill_md(def, &trigger_slug),
+                format_label: workflow_target_format_label(agent, backend),
+                content: render_manual_workflow_skill_md_for_agent(def, &trigger_slug, agent),
             })
         }
         AgentId::ClaudeDesktop | AgentId::Zed => {
@@ -1751,6 +2465,12 @@ fn sha256_hex(content: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn escape_yaml_double_quoted(raw: &str) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    serde_json::to_string(&single_line)
+        .unwrap_or_else(|_| format!("\"{}\"", single_line.replace('"', "'")))
+}
+
 fn render_stage_overview_markdown(def: &WorkflowDefinition) -> String {
     let mut lines = Vec::new();
     for (idx, s) in def.stages.iter().enumerate() {
@@ -1760,11 +2480,22 @@ fn render_stage_overview_markdown(def: &WorkflowDefinition) -> String {
             (None, None) => "host interactive".to_string(),
         };
         let mut gates = Vec::new();
+        if !s.inputs.is_empty() {
+            gates.push(format!("inputs: `{}`", s.inputs.join("`, `")));
+        }
         if !s.outputs.is_empty() {
             gates.push(format!("outputs: `{}`", s.outputs.join("`, `")));
         }
         if let Some(ref cmd) = s.check_command {
             gates.push(format!("verify: `{cmd}` (retries <= {})", s.max_retries));
+        }
+        if !s.transitions.is_empty() {
+            let routes: Vec<String> = s
+                .transitions
+                .iter()
+                .map(|t| format!("`{}` -> `{}`", t.match_pattern, t.goto))
+                .collect();
+            gates.push(format!("branch: {}", routes.join(", ")));
         }
         if s.require_approval {
             gates.push("human-approval-required".into());
@@ -1787,59 +2518,64 @@ fn render_stage_overview_markdown(def: &WorkflowDefinition) -> String {
     lines.join("\n")
 }
 
-fn render_manual_workflow_skill_md(def: &WorkflowDefinition, trigger_slug: &str) -> String {
+fn render_manual_workflow_skill_md_for_agent(
+    def: &WorkflowDefinition,
+    trigger_slug: &str,
+    agent: AgentId,
+) -> String {
     let stages_md = render_stage_overview_markdown(def);
+    let yaml_desc = escape_yaml_double_quoted(&def.description);
+    // Antigravity hides `disable-model-invocation: true` skills from `<skills>` without exposing a
+    // user `/flow-*` slash command; omit `disable-model-invocation` on Antigravity so it remains discoverable!
+    let invocation_meta = if agent == AgentId::Antigravity {
+        "user-invocable: true\n"
+    } else {
+        "user-invocable: true\ndisable-model-invocation: true\n"
+    };
     format!(
         "---\n\
 name: {trigger_slug}\n\
-description: \"{}\"\n\
-user-invocable: true\n\
-disable-model-invocation: true\n\
-argument-hint: \"<feature-slug> <task-description>\"\n\
+description: {yaml_desc}\n\
+{invocation_meta}\
+argument-hint: \"<task-description>\"\n\
 ---\n\n\
 # {} (`{}`)\n\n\
 {}\n\n\
 ## Deterministic Execution Protocol (`preen flow`)\n\n\
-Do **not** skip stages or improvise agent selection. Follow Preen's deterministic state machine:\n\n\
-1. Start or inspect the run for the user's request (`$ARGUMENTS`):\n\
+Do **not** skip stages, self-approve gates, or improvise agent selection. Follow Preen's deterministic state machine:\n\n\
+1. Derive a concise 2-4 word `<short-kebab-slug>` from the user's task (`$ARGUMENTS`) and initialize the run:\n\
    ```sh\n\
    preen flow start {} --slug <short-kebab-slug> --task \"$ARGUMENTS\" --json\n\
    ```\n\
 2. Follow the returned JSON stage contract:\n\
-   - When `stage_kind` is `interactive`, discuss with the user in this chat (do NOT edit code), write `expected_outputs`, and wait for user confirmation before running `preen flow approve <slug>`.\n\
-   - When `resolved_route` specifies a target `agent` / `model`, either execute `preen flow step-run <slug> --json` (built-in Direct CLI / Custom Bridge) or dispatch to that exact agent & model.\n\
+   - When `stage_kind` is `interactive`, discuss with the user in this chat (do NOT edit business code) and write `expected_outputs`.\n\
+   - When `resolved_route` specifies a target `agent` / `model`, execute `preen flow step-run <slug> --json` (built-in Direct CLI / Custom Bridge) or dispatch to that exact agent & model.\n\
 3. Advance past each stage strictly via:\n\
    ```sh\n\
    preen flow next <slug> --json\n\
    ```\n\
-   If `blocker` is non-null, resolve the missing artifact, failing test, or pending human approval before continuing.\n\n\
+   - If `status == \"blocked_gate\"`, resolve the missing/tampered artifact or fix the failing `check_command` before retrying `preen flow next`.\n\
+   - If `status == \"awaiting_approval\"`, **STOP immediately** and present the artifact to the user. **NEVER run `preen flow approve` yourself** (non-interactive AI subprocesses are rejected); wait for the user to approve in their terminal (`preen flow approve <slug>`) or in Preen Desktop before running `preen flow next <slug> --json`.\n\n\
 ## Stage Pipeline Reference\n\n\
 {stages_md}\n",
-        def.description.replace('"', "'"),
-        def.name,
-        def.id,
-        def.description,
-        def.id
+        def.name, def.id, def.description, def.id
     )
 }
 
 fn render_slash_markdown_command(def: &WorkflowDefinition, arg_token: &str) -> String {
     let stages_md = render_stage_overview_markdown(def);
+    let yaml_desc = escape_yaml_double_quoted(&def.description);
     format!(
         "---\n\
-description: \"{}\"\n\
-argument-hint: \"<feature-slug> <task>\"\n\
+description: {yaml_desc}\n\
+argument-hint: \"<task-description>\"\n\
 ---\n\n\
 Execute Preen deterministic workflow `{}` ({}) for task: {arg_token}\n\n\
-1. Initialize state machine: `preen flow start {} --slug <kebab-slug> --task {:?} --json`\n\
-2. At each step, obey the JSON `resolved_route` (`agent` + `model`) and `expected_outputs`. Run `preen flow step-run <slug> --json` for background delegated stages, `preen flow approve <slug>` after user sign-off on approval gates, and `preen flow next <slug> --json` to verify gates and advance.\n\n\
+1. Derive a concise 2-4 word `<kebab-slug>` from the task and initialize state machine: `preen flow start {} --slug <kebab-slug> --task {:?} --json`\n\
+2. At each step, obey the JSON `resolved_route` (`agent` + `model`), `required_inputs`, and `expected_outputs`. Run `preen flow step-run <slug> --json` for background delegated stages and `preen flow next <slug> --json` to verify gates and advance. When `status == \"awaiting_approval\"`, **STOP** and ask the human user to run `preen flow approve <slug>` in their terminal or click Approve in Preen Desktop (**never** run `preen flow approve` yourself).\n\n\
 ### Stages\n\
 {stages_md}\n",
-        def.description.replace('"', "'"),
-        def.id,
-        def.name,
-        def.id,
-        arg_token
+        def.id, def.name, def.id, arg_token
     )
 }
 
@@ -1853,7 +2589,7 @@ fn render_gemini_toml_command(def: &WorkflowDefinition) -> String {
 
 fn render_claude_js_workflow(def: &WorkflowDefinition) -> String {
     let mut out = format!(
-        "// Generated by Preen Workflow Compiler — {}\n// Deterministic Dynamic Workflow for Claude Code / Pi / OMP\n\nexport default async function run(args) {{\n  const task = Array.isArray(args) ? args.join(' ') : String(args ?? '');\n  let contextAcc = `Task: ${{task}}`;\n",
+        "// Generated by Preen Workflow Compiler — {}\n// Deterministic Dynamic Workflow for Claude Code / Pi / OMP\n\nexport default async function run(args) {{\n  const task = Array.isArray(args) ? args.join(' ') : String(args ?? '');\n  const slug = task.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'run';\n  let contextAcc = `Task: ${{task}} (slug: ${{slug}})`;\n",
         def.name
     );
     for s in &def.stages {
@@ -1861,7 +2597,9 @@ fn render_claude_js_workflow(def: &WorkflowDefinition) -> String {
             .instruction
             .replace('\\', "\\\\")
             .replace('`', "\\`")
-            .replace("${", "\\${");
+            .replace("${", "\\${")
+            .replace("{{task}}", "${task}")
+            .replace("{{slug}}", "${slug}");
         let worktree_opt = if s.worktree_isolation {
             ", isolation: 'worktree'"
         } else {
@@ -1971,6 +2709,8 @@ mod tests {
                     outputs: Vec::new(),
                     check_command: None,
                     on_fail_goto: None,
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 1,
                     require_approval: false,
                     worktree_isolation: false,
@@ -1987,6 +2727,8 @@ mod tests {
                     outputs: vec![".preen/flow/{{slug}}/01-requirements.md".into()],
                     check_command: None,
                     on_fail_goto: None,
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 1,
                     require_approval: true,
                     worktree_isolation: false,
@@ -2003,6 +2745,8 @@ mod tests {
                     outputs: vec!["docs/specs/{{slug}}.md".into()],
                     check_command: None,
                     on_fail_goto: None,
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 2,
                     require_approval: true,
                     worktree_isolation: false,
@@ -2019,6 +2763,8 @@ mod tests {
                     outputs: Vec::new(),
                     check_command: None,
                     on_fail_goto: None,
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 3,
                     require_approval: false,
                     worktree_isolation: true,
@@ -2035,6 +2781,8 @@ mod tests {
                     outputs: Vec::new(),
                     check_command: Some("test -f tests_green.flag".into()),
                     on_fail_goto: Some("implement".into()),
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 3,
                     require_approval: false,
                     worktree_isolation: false,
@@ -2051,6 +2799,8 @@ mod tests {
                     outputs: vec![".preen/flow/{{slug}}/05-delivery.md".into()],
                     check_command: None,
                     on_fail_goto: None,
+                    transitions: Vec::new(),
+                    next_stage: None,
                     max_retries: 1,
                     require_approval: false,
                     worktree_isolation: false,
@@ -2372,6 +3122,7 @@ mod tests {
         );
 
         // 3. Antigravity -> `.gemini/antigravity/skills/flow-spec-driven-dev/SKILL.md`
+        //    (omits `disable-model-invocation: true` so Antigravity discovers it in `<skills>`)
         let agy_skill = set_workflow_agent_enabled(
             &paths,
             &wf,
@@ -2386,16 +3137,36 @@ mod tests {
         .unwrap();
         assert!(agy_skill.ends_with("flow-spec-driven-dev/SKILL.md"));
         assert!(
-            fs::read_to_string(&agy_skill)
+            !fs::read_to_string(&agy_skill)
                 .unwrap()
                 .contains("disable-model-invocation: true")
         );
 
-        // Disable all three -> cleans up cleanly
+        // 3b. Codex -> `.codex/skills/flow-spec-driven-dev/SKILL.md` (includes `disable-model-invocation: true`)
+        let codex_skill = set_workflow_agent_enabled(
+            &paths,
+            &wf,
+            &mut reg,
+            &mut ledger_map,
+            WorkflowBackendKind::DirectCli,
+            5,
+            AgentId::Codex,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            fs::read_to_string(&codex_skill)
+                .unwrap()
+                .contains("disable-model-invocation: true")
+        );
+
+        // Disable all four -> cleans up cleanly
         for a in [
             AgentId::GeminiCli,
             AgentId::ClaudeCode,
             AgentId::Antigravity,
+            AgentId::Codex,
         ] {
             set_workflow_agent_enabled(
                 &paths,

@@ -31,7 +31,15 @@ const TRAE_SCHEMA: JsonMcpSchema = JsonMcpSchema {
 
 impl TraeAdapter {
     fn user_dir(paths: &PreenPaths) -> PathBuf {
-        paths.roaming_config_dir().join("Trae").join("User")
+        let intl = paths.roaming_config_dir().join("Trae").join("User");
+        if intl.exists() {
+            return intl;
+        }
+        let cn = paths.roaming_config_dir().join("Trae CN").join("User");
+        if cn.exists() {
+            return cn;
+        }
+        intl
     }
 }
 
@@ -44,8 +52,31 @@ impl AgentAdapter for TraeAdapter {
         Self::user_dir(paths).join("mcp.json")
     }
 
+    fn all_config_paths(&self, paths: &PreenPaths) -> Vec<PathBuf> {
+        vec![
+            paths
+                .roaming_config_dir()
+                .join("Trae")
+                .join("User")
+                .join("mcp.json"),
+            paths
+                .roaming_config_dir()
+                .join("Trae CN")
+                .join("User")
+                .join("mcp.json"),
+        ]
+    }
+
     fn skills_dir(&self, paths: &PreenPaths) -> Option<PathBuf> {
-        Some(paths.home_dir.join(".trae").join("skills"))
+        let intl = paths.home_dir.join(".trae").join("skills");
+        if intl.exists() {
+            return Some(intl);
+        }
+        let cn = paths.home_dir.join(".trae-cn").join("skills");
+        if cn.exists() {
+            return Some(cn);
+        }
+        Some(intl)
     }
 
     fn project_skills_rel_dir(&self) -> Option<&'static str> {

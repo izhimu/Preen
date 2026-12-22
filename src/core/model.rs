@@ -738,6 +738,23 @@ impl McpServerEntry {
         }
     }
 
+    /// Compares semantic equivalence on `agent`, accounting for clients whose native config schema
+    /// unifies Streamable HTTP and SSE into a single remote transport (`OpenCode` `"type": "remote"`).
+    pub fn matches_for_agent(&self, other: &Self, agent: AgentId) -> bool {
+        let a = self.semantic_signature();
+        let b = other.semantic_signature();
+        if a == b {
+            return true;
+        }
+        if matches!(agent, AgentId::OpenCode)
+            && matches!(a.transport, McpTransport::Http | McpTransport::Sse)
+            && matches!(b.transport, McpTransport::Http | McpTransport::Sse)
+        {
+            return a.url == b.url && a.headers == b.headers;
+        }
+        false
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self.transport {
             McpTransport::Stdio => {

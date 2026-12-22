@@ -216,7 +216,16 @@ impl AgentAdapter for CodexAdapter {
                 })
                 .unwrap_or_default();
 
-            let env = extract_toml_string_map(tbl.get("env"));
+            let mut env = extract_toml_string_map(tbl.get("env"));
+            if let Some(env_vars) = tbl.get("env_vars").and_then(Item::as_array) {
+                for var_val in env_vars.iter().filter_map(TomlValue::as_str) {
+                    let var = var_val.trim();
+                    if !var.is_empty() {
+                        env.entry(var.to_owned())
+                            .or_insert_with(|| format!("${{env:{var}}}"));
+                    }
+                }
+            }
 
             // Merge static `http_headers`, dynamic `env_http_headers`, and `bearer_token_env_var`
             let mut headers = extract_toml_string_map(tbl.get("http_headers"));
@@ -351,16 +360,60 @@ impl AgentAdapter for CodexAdapter {
                         } else {
                             sub.remove("args");
                         }
-                        if !spec.env.is_empty() {
-                            let mut env_inline = InlineTable::new();
-                            for (k, v) in &spec.env {
-                                env_inline.insert(k, TomlValue::from(v.as_str()));
+                        let mut passthrough_vars: Vec<String> = Vec::new();
+                        let mut static_env: BTreeMap<String, String> = BTreeMap::new();
+                        for (k, v) in &spec.env {
+                            if let Some(var) = extract_pure_env_var(v)
+                                && var == k
+                            {
+                                passthrough_vars.push(var.to_owned());
+                            } else {
+                                static_env.insert(k.clone(), v.clone());
+                            }
+                        }
+                        if !passthrough_vars.is_empty() {
+                            let mut arr = Array::new();
+                            for var in &passthrough_vars {
+                                arr.push(var.as_str());
                             }
                             set_toml_key_preserving_decor(
                                 sub,
-                                "env",
-                                Item::Value(TomlValue::InlineTable(env_inline)),
+                                "env_vars",
+                                Item::Value(TomlValue::Array(arr)),
                             );
+                        } else {
+                            sub.remove("env_vars");
+                        }
+                        if !static_env.is_empty() {
+                            if let Some(existing_env_tbl) =
+                                sub.get_mut("env").and_then(Item::as_table_mut)
+                            {
+                                let stale: Vec<String> = existing_env_tbl
+                                    .iter()
+                                    .map(|(k, _)| k.to_owned())
+                                    .filter(|k| !static_env.contains_key(k))
+                                    .collect();
+                                for k in stale {
+                                    existing_env_tbl.remove(&k);
+                                }
+                                for (k, v) in &static_env {
+                                    set_toml_key_preserving_decor(
+                                        existing_env_tbl,
+                                        k,
+                                        toml_edit::value(v.as_str()),
+                                    );
+                                }
+                            } else {
+                                let mut env_inline = InlineTable::new();
+                                for (k, v) in &static_env {
+                                    env_inline.insert(k, TomlValue::from(v.as_str()));
+                                }
+                                set_toml_key_preserving_decor(
+                                    sub,
+                                    "env",
+                                    Item::Value(TomlValue::InlineTable(env_inline)),
+                                );
+                            }
                         } else {
                             sub.remove("env");
                         }
@@ -369,6 +422,7 @@ impl AgentAdapter for CodexAdapter {
                         sub.remove("command");
                         sub.remove("args");
                         sub.remove("env");
+                        sub.remove("env_vars");
 
                         if let Some(url) = &spec.url {
                             set_toml_key_preserving_decor(
@@ -459,8 +513,11 @@ impl AgentAdapter for CodexAdapter {
 
 /// Updates a TOML table key's value in-place when already present so any leading comment decor
 /// attached to the key survives untouched.
-fn set_toml_key_preserving_decor(tbl: &mut Table, key: &str, item: Item) {
+fn set_toml_key_preserving_decor(tbl: &mut Table, key: &str, mut item: Item) {
     if let Some(existing) = tbl.get_mut(key) {
+        if let (Some(old_val), Some(new_val)) = (existing.as_value(), item.as_value_mut()) {
+            *new_val.decor_mut() = old_val.decor().clone();
+        }
         *existing = item;
     } else {
         tbl.insert(key, item);

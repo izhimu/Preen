@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 - 2026-12-21
+
+- Adopted fullscreen-responsive logical viewport layout, dynamic pane sizing, adaptive card columns, and resizable Settings Workbench (`920×640` base up to `1280×860`).
+- Expanded cross-platform self-updater (`macos.rs`, `windows.rs`), Stage DAG workflow execution, client adapters, MCP probing, skill store/sync, agent lifecycle management, built-in `preen` skill references, and adapter/CLI E2E tests.
+- Updated `perch-ui` dependency to `3b93580` (`v0.1.1`).
+
 ## 0.1.0
 
 - **16-Client Non-Destructive Skills & MCP Engine**: Unified local management across **Claude Code**, **Codex CLI**, **Gemini CLI**, **Oh My Pi (OMP)**, **Pi Coding Agent**, **Antigravity**, **Cursor**, **Windsurf**, **OpenCode**, **VS Code / Copilot**, **Cline**, **Roo Code**, **Kiro**, **Trae**, **Zed**, and **Claude Desktop** with comment-preserving JSONC top-level splicing, `toml_edit` AST updates, re-entrant cross-process file locks (`.preen-registry.lock`), v2 ownership ledger (`state.json`), and pre-write rolling backups (`backups/<agent>/`) with one-click snapshot restoration.

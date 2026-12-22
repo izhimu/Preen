@@ -25,8 +25,8 @@ use crate::{
         },
     },
     platform::{
-        AppliedMountKind, PreenPaths, copy_dir_recursive, expand_tilde, mount_skill_directory,
-        unmount_skill_directory, validate_safe_slug,
+        AppliedMountKind, PreenPaths, copy_dir_recursive, expand_tilde, is_link_or_junction,
+        mount_skill_directory, remove_entry_no_follow, unmount_skill_directory, validate_safe_slug,
     },
 };
 
@@ -201,13 +201,47 @@ pub fn is_same_in_place_source_dir(target_path: &Path, source_dir: &Path) -> boo
     let Ok(meta) = fs::symlink_metadata(target_path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_link_or_junction(&meta) || !meta.is_dir() {
         return false;
     }
     matches!(
         (fs::canonicalize(target_path), fs::canonicalize(source_dir)),
         (Ok(a), Ok(b)) if a == b
     )
+}
+
+fn is_relocatable_store_skill(entry: &SkillEntry) -> bool {
+    match &entry.source {
+        crate::core::model::SkillSource::Git { .. } => true,
+        crate::core::model::SkillSource::Local { path } => {
+            let t = path.trim();
+            !t.starts_with('~') && !Path::new(t).is_absolute()
+        }
+        crate::core::model::SkillSource::ExternalDir { .. } => false,
+    }
+}
+
+fn relocate_directory_atomically(from: &Path, to: &Path) -> Result<()> {
+    let parent = to.parent().context("目标技能目录缺少父目录")?;
+    fs::create_dir_all(parent)?;
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let tmp = parent.join(format!(
+        ".relocate-{}-{}.tmp",
+        to.file_name().and_then(|n| n.to_str()).unwrap_or("skill"),
+        std::process::id()
+    ));
+    if fs::symlink_metadata(&tmp).is_ok() {
+        let _ = remove_entry_no_follow(&tmp);
+    }
+    copy_dir_recursive(from, &tmp)?;
+    if fs::symlink_metadata(to).is_ok() {
+        remove_entry_no_follow(to)?;
+    }
+    fs::rename(&tmp, to)?;
+    remove_entry_no_follow(from)?;
+    Ok(())
 }
 
 /// Checks whether `target_path` is safely owned by Preen (either recorded in ledger, or a symlink
@@ -349,6 +383,42 @@ pub fn set_skill_target_enabled(
             );
         }
 
+        let parked_dir = paths.parked_skills_store_dir().join(skill_id);
+        if target == SkillTarget::Universal
+            && is_relocatable_store_skill(&entry_snapshot)
+            && source_dir == parked_dir
+            && fs::symlink_metadata(&target_path).is_err()
+        {
+            relocate_directory_atomically(&parked_dir, &target_path)?;
+            let new_canon = fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+            let new_hash = compute_skill_content_hash(&new_canon)?;
+            if let Some(entry) = managed_skills.get_mut(skill_id) {
+                entry.universal = true;
+            }
+            for &ag in &entry_snapshot.agents {
+                if let Some(ag_root) = target_skills_dir(paths, SkillTarget::Agent(ag)) {
+                    let ag_target = ag_root.join(skill_id);
+                    if let Ok(mk) =
+                        mount_skill_directory(&new_canon, &ag_target, skill_id, policy, true)
+                    {
+                        record_target_mount(
+                            skill_mounts,
+                            legacy_managed_skills,
+                            SkillTarget::Agent(ag),
+                            skill_id,
+                            ManagedMountRecord {
+                                mount_kind: mk,
+                                source_dir: new_canon.clone(),
+                                content_hash: new_hash.clone(),
+                                updated_at: Utc::now(),
+                            },
+                        );
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
         // If the target path IS the authoritative in-place source directory itself (e.g. adopted
         // from `~/.agents/skills/<id>`), never mount onto itself or record it as a removable copy.
         if is_in_place_source {
@@ -407,7 +477,40 @@ pub fn set_skill_target_enabled(
         }
         Ok(Some(mount_kind))
     } else {
-        if !is_in_place_source
+        if target == SkillTarget::Universal
+            && is_in_place_source
+            && is_relocatable_store_skill(&entry_snapshot)
+            && paths.skills_store_dir() == paths.universal_skills_dir()
+        {
+            let parked_dir = paths.parked_skills_store_dir().join(skill_id);
+            if fs::symlink_metadata(&parked_dir).is_ok() {
+                let _ = remove_entry_no_follow(&parked_dir);
+            }
+            relocate_directory_atomically(&target_path, &parked_dir)?;
+            let parked_canon = fs::canonicalize(&parked_dir).unwrap_or_else(|_| parked_dir.clone());
+            let parked_hash = compute_skill_content_hash(&parked_canon)?;
+            for &ag in &entry_snapshot.agents {
+                if let Some(ag_root) = target_skills_dir(paths, SkillTarget::Agent(ag)) {
+                    let ag_target = ag_root.join(skill_id);
+                    if let Ok(mk) =
+                        mount_skill_directory(&parked_canon, &ag_target, skill_id, policy, true)
+                    {
+                        record_target_mount(
+                            skill_mounts,
+                            legacy_managed_skills,
+                            SkillTarget::Agent(ag),
+                            skill_id,
+                            ManagedMountRecord {
+                                mount_kind: mk,
+                                source_dir: parked_canon.clone(),
+                                content_hash: parked_hash.clone(),
+                                updated_at: Utc::now(),
+                            },
+                        );
+                    }
+                }
+            }
+        } else if !is_in_place_source
             && fs::symlink_metadata(&target_path).is_ok()
             && is_safe_owned_mount_path(paths, &target_path, Some(&source_dir), ledger_owned)
         {
@@ -502,7 +605,7 @@ pub fn adopt_external_skill(
                 let Ok(sym_meta) = fs::symlink_metadata(&candidate_path) else {
                     continue;
                 };
-                let is_symlink = sym_meta.file_type().is_symlink();
+                let is_symlink = is_link_or_junction(&sym_meta);
                 let cand_canon = fs::canonicalize(&candidate_path).ok();
                 let same_canon = cand_canon.as_deref() == Some(canon_source.as_path());
                 let same_hash = !same_canon
@@ -561,7 +664,7 @@ pub fn adopt_external_skill(
             {
                 let target_path = target_root.join(&imported_id);
                 if let Ok(meta) = fs::symlink_metadata(&target_path)
-                    && !meta.file_type().is_symlink()
+                    && !is_link_or_junction(&meta)
                     && meta.is_dir()
                 {
                     let bak = backup_skill_dir(
@@ -897,7 +1000,7 @@ fn inspect_target_mount_status(
         };
     };
 
-    if sym_meta.file_type().is_symlink() {
+    if is_link_or_junction(&sym_meta) {
         let Some((raw_resolved, canon_opt)) = resolve_symlink_target_path(target_path) else {
             return SkillDriftEntry {
                 skill_id: skill_id.to_string(),
@@ -1033,7 +1136,7 @@ pub fn is_identical_skill_dir_collision(
 ) -> Option<(PathBuf, String)> {
     let entry = managed_skills.get(skill_id)?;
     let meta = fs::symlink_metadata(target_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_link_or_junction(&meta) || !meta.is_dir() {
         return None;
     }
     let source_dir = resolve_skill_entry_dir(paths, skill_id, entry, custom_sources);
@@ -1485,7 +1588,7 @@ pub fn refresh_copied_mounts_for_skill(
         };
         let target_path = dir.join(skill_id);
         let is_symlink = fs::symlink_metadata(&target_path)
-            .map(|m| m.file_type().is_symlink())
+            .map(|m| is_link_or_junction(&m))
             .unwrap_or(false);
         if is_symlink || is_same_in_place_source_dir(&target_path, &canon_source) {
             continue;

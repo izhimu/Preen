@@ -39,7 +39,7 @@ Preen
 │                                   #   Windsurf, OpenCode, Cline, Roo Code, VS Code Copilot, Zed, Claude Desktop, Trae, Kiro）
 ├── src/secret/                     # ${env:VAR} 跨客户端占位符双向转译、探测展开与敏感凭据遮罩
 ├── src/platform/                   # 跨平台路径、同目录原子写+滚动备份、软链/NTFS Junction、0600 Token 认证单实例锁、带超时进程执行器
-├── src/update/                     # GitHub Releases HTTPS 白名单检查、SHA-256 校验与原子自更新重启握手
+├── src/update/                     # Linux / macOS / Windows 全平台 GitHub Releases 检查、SHA-256/CRC-32/codesign 校验与原子自更新重启握手
 └── src/gui/                        # #[cfg(feature = "gui")] 基于 perch-ui (GPUI 0.3) 的紫晶桌面工作台
     ├── mod.rs / shell.rs / tray.rs # 跨平台无边框壳层、Linux ksni + Win/macOS 原生常驻系统托盘与隐藏态指纹巡检
     ├── state.rs / theme.rs         # Preen Amethyst 紫晶深浅色 + 8 套 IDE 主题（WCAG 校验）与全状态缓存

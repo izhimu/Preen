@@ -265,7 +265,7 @@ impl PreenAppView {
         let ledger = OwnershipLedger::load_or_default(&paths).unwrap_or_default();
         let ui_prefs = UiPreferences::load_or_default(&paths);
         let scan_report = inspect_host_agents(&paths, &config, &ledger);
-        let agent_inventory = scan_agent_inventory(&paths, false);
+        let agent_inventory = crate::core::agent_manager::scan_agent_presence_fast(&paths);
         let selected_managed_agent = agent_inventory
             .items
             .iter()
@@ -786,9 +786,18 @@ impl PreenAppView {
         let updater = Updater::default();
         let initial_palette = ui_prefs.theme.palette();
 
-        // Background Task 1: Silent startup release check (non-blocking)
+        // Background Task 1: Silent startup release check + full background agent storage size scan
         let updater_bg = updater.clone();
+        let startup_inv_paths = paths.clone();
         let update_check_task = Some(cx.spawn(async move |view, cx| {
+            let full_inv = cx
+                .background_executor()
+                .spawn(async move { scan_agent_inventory(&startup_inv_paths, false) })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.runtime.agent_inventory = full_inv;
+                cx.notify();
+            });
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = cx
                 .background_executor()
@@ -842,6 +851,7 @@ impl PreenAppView {
                             build_skill_catalog(&wp, &fresh_cfg.skills, &fresh_cfg.skill_sources);
                         let fresh_quota = QuotaLedger::load_or_default(&wp).unwrap_or_default();
                         let fresh_wfs = scan_workflows_store(&wp);
+                        let fresh_inv = scan_agent_inventory(&wp, false);
                         Some((
                             fp,
                             fresh_cfg,
@@ -851,6 +861,7 @@ impl PreenAppView {
                             catalog,
                             fresh_quota,
                             fresh_wfs,
+                            fresh_inv,
                         ))
                     })
                     .await;
@@ -864,6 +875,7 @@ impl PreenAppView {
                     catalog,
                     fresh_quota,
                     fresh_wfs,
+                    fresh_inv,
                 )) = refreshed
                 {
                     let keep = view.update(cx, |this, cx| {
@@ -875,6 +887,7 @@ impl PreenAppView {
                         this.runtime.skill_catalog_snapshot = catalog;
                         this.runtime.quota_ledger = fresh_quota;
                         this.runtime.workflows_catalog = fresh_wfs;
+                        this.runtime.agent_inventory = fresh_inv;
                         this.runtime.skill_catalog.rebuild_managed(
                             &this.paths,
                             &this.config.skills,
@@ -2449,22 +2462,23 @@ impl PreenAppView {
 
         let paths_bg = self.paths.clone();
         let mut config_bg = self.config.clone();
-        let ledger_bg = self.ledger.clone();
+        let mut ledger_bg = self.ledger.clone();
         let sid_bg = skill_id.clone();
 
         let task = cx.background_executor().spawn(async move {
-            let res = update_managed_git_skill(&paths_bg, &mut config_bg, &ledger_bg, &sid_bg);
-            (res, config_bg)
+            let res = update_managed_git_skill(&paths_bg, &mut config_bg, &mut ledger_bg, &sid_bg);
+            (res, config_bg, ledger_bg)
         });
 
         cx.spawn(async move |view, cx| {
-            let (res, updated_cfg) = task.await;
+            let (res, updated_cfg, updated_ledger) = task.await;
             let _ = view.update(cx, |this, cx| {
                 this.runtime.pulling_git_skill = None;
                 let loc = this.ui_prefs.locale;
                 match res {
                     Ok(Some(sha)) => {
                         this.config = updated_cfg;
+                        this.ledger = updated_ledger;
                         this.rebuild_local_caches();
                         let msg = match loc {
                             UiLocale::ZhCn => format!("`{skill_id}` 已更新至最新提交 {sha}"),
@@ -2643,7 +2657,11 @@ impl PreenAppView {
             let res = task.await;
             let _ = view.update(cx, |this, cx| {
                 if let Err(err) = res {
-                    this.show_toast_toned(format!("{err:#}"), ToastTone::Error, cx);
+                    let msg = crate::i18n::localize_updater_message(
+                        &format!("{err:#}"),
+                        this.ui_prefs.locale,
+                    );
+                    this.show_toast_toned(msg, ToastTone::Error, cx);
                 } else {
                     cx.notify();
                 }
@@ -2657,7 +2675,13 @@ impl PreenAppView {
             Ok(()) => {
                 self.quit_desktop(window, cx);
             }
-            Err(err) => self.show_toast_toned(format!("{err:#}"), ToastTone::Error, cx),
+            Err(err) => {
+                let msg = crate::i18n::localize_updater_message(
+                    &format!("{err:#}"),
+                    self.ui_prefs.locale,
+                );
+                self.show_toast_toned(msg, ToastTone::Error, cx);
+            }
         }
     }
 
@@ -3907,6 +3931,11 @@ impl PreenAppView {
             .unwrap_or(3)
             .clamp(1, 20);
 
+        let (existing_transitions, existing_next_stage) = editing_index
+            .and_then(|idx| def.stages.get(idx))
+            .map(|st| (st.transitions.clone(), st.next_stage.clone()))
+            .unwrap_or_default();
+
         let new_stage = WorkflowStage {
             id: st_id.clone(),
             title,
@@ -3919,6 +3948,8 @@ impl PreenAppView {
             outputs,
             check_command,
             on_fail_goto,
+            transitions: existing_transitions,
+            next_stage: existing_next_stage,
             max_retries,
             require_approval: self.runtime.stage_draft_require_approval,
             worktree_isolation: self.runtime.stage_draft_worktree,
@@ -4316,31 +4347,25 @@ impl PreenAppView {
         });
         cx.notify();
 
+        let paths_bg = self.paths.clone();
         cx.spawn(async move |view, cx| {
-            let mut healthy = 0usize;
-            for (idx, (sid, entry)) in queue.into_iter().enumerate() {
-                let sid_bg = sid.clone();
-                let rep = cx
-                    .background_executor()
-                    .spawn(async move { probe_mcp_server(&sid_bg, &entry, Duration::from_secs(8)) })
-                    .await;
-                if rep.ok {
-                    healthy += 1;
-                }
-                let keep = view.update(cx, |this, cx| {
-                    this.runtime.probe_reports.insert(sid, rep);
-                    this.runtime.probing_all_mcps = Some(ProbeAllProgress {
-                        completed: idx + 1,
-                        total,
-                        current_server: None,
-                    });
-                    cx.notify();
-                });
-                if keep.is_err() {
-                    return;
-                }
-            }
+            let reports = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::core::mcp_probe::probe_mcp_servers_concurrent(
+                        &paths_bg,
+                        &queue,
+                        Duration::from_secs(8),
+                    )
+                })
+                .await;
+            let healthy = reports.iter().filter(|r| r.ok).count();
             let _ = view.update(cx, |this, cx| {
+                for rep in reports {
+                    this.runtime
+                        .probe_reports
+                        .insert(rep.server_id.clone(), rep);
+                }
                 this.runtime.probing_all_mcps = None;
                 let loc = this.ui_prefs.locale;
                 let msg = match loc {
@@ -5111,6 +5136,7 @@ impl PreenAppView {
 impl Render for PreenAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(BASE_REM_SIZE * self.ui_prefs.zoom_factor()));
+        let layout = crate::gui::shell::Viewport::from_window(window);
 
         let target_theme = self.ui_prefs.theme;
         if perch_ui::theme::active_theme_id(cx).as_ref() != target_theme.id() {
@@ -5186,13 +5212,17 @@ impl Render for PreenAppView {
 
         let main_canvas = match self.active_view {
             PrimaryView::Overview => self
-                .render_overview_view(&p, glow_time, pulse, cx)
+                .render_overview_view(layout, &p, glow_time, pulse, cx)
                 .into_any_element(),
-            PrimaryView::Skills => self.render_skills_view(&p, cx).into_any_element(),
-            PrimaryView::Mcp => self.render_mcp_view(&p, cx).into_any_element(),
-            PrimaryView::Agents => self.render_agents_view(&p, cx).into_any_element(),
-            PrimaryView::Providers => self.render_providers_view(&p, cx).into_any_element(),
-            PrimaryView::Workflows => self.render_workflows_view(&p, cx).into_any_element(),
+            PrimaryView::Skills => self.render_skills_view(layout, &p, cx).into_any_element(),
+            PrimaryView::Mcp => self.render_mcp_view(layout, &p, cx).into_any_element(),
+            PrimaryView::Agents => self.render_agents_view(layout, &p, cx).into_any_element(),
+            PrimaryView::Providers => self
+                .render_providers_view(layout, &p, cx)
+                .into_any_element(),
+            PrimaryView::Workflows => self
+                .render_workflows_view(layout, &p, cx)
+                .into_any_element(),
         };
 
         let modal_layer = shown_modal.map(|modal_kind| {
@@ -5206,6 +5236,7 @@ impl Render for PreenAppView {
                 move |prog, is_interactive, _win, app| {
                     entity.update(app, |view, cx| {
                         view.render_active_modal(
+                            layout,
                             &p_modal,
                             &modal_kind,
                             prog,
@@ -5753,3 +5784,5 @@ mod tests {
         );
     }
 }
+
+mod workbench;

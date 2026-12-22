@@ -109,8 +109,13 @@ pub fn set_skill_agents_enabled(
     }
 
     let policy = config.settings.mount_policy;
+    let mut mutated_any = false;
     for &agent in agents {
         if enabled && !agent.supports_skills() {
+            if mutated_any {
+                let _ = ledger.save(paths);
+                let _ = config.save(paths);
+            }
             bail!(
                 "客户端 `{}` 不支持本地 Skills 目录挂载",
                 agent.display_name()
@@ -119,7 +124,7 @@ pub fn set_skill_agents_enabled(
         if !agent.supports_skills() {
             continue;
         }
-        set_skill_target_enabled(
+        if let Err(err) = set_skill_target_enabled(
             paths,
             &mut config.skills,
             &config.skill_sources,
@@ -129,7 +134,14 @@ pub fn set_skill_agents_enabled(
             skill_id,
             SkillTarget::Agent(agent),
             enabled,
-        )?;
+        ) {
+            if mutated_any {
+                let _ = ledger.save(paths);
+                let _ = config.save(paths);
+            }
+            return Err(err);
+        }
+        mutated_any = true;
     }
 
     ledger.save(paths)?;
@@ -314,11 +326,10 @@ pub fn delete_managed_skill(
 pub fn update_managed_git_skill(
     paths: &PreenPaths,
     config: &mut PreenConfig,
-    ledger: &OwnershipLedger,
+    ledger: &mut OwnershipLedger,
     skill_id: &str,
 ) -> Result<Option<String>> {
     validate_safe_slug(skill_id)?;
-    let policy = config.settings.mount_policy;
     let mut entry = config
         .skills
         .get(skill_id)
@@ -326,21 +337,23 @@ pub fn update_managed_git_skill(
         .with_context(|| format!("未找到已纳管的技能 `{skill_id}`"))?;
     let updated_sha = refresh_git_skill_files(paths, skill_id, &mut entry)?;
     if updated_sha.is_some() {
-        config.skills.insert(skill_id.to_owned(), entry);
-        let mut ledger_copy = ledger.clone();
-        let refreshed = refresh_copied_mounts_for_skill(
-            paths,
-            &config.skills,
-            &config.skill_sources,
-            &mut ledger_copy.skill_mounts,
-            &mut ledger_copy.managed_skills,
-            policy,
-            skill_id,
-        )?;
-        if refreshed > 0 {
-            ledger_copy.save(paths)?;
-        }
-        config.save(paths)?;
+        let (_, fresh_cfg, fresh_ledger) =
+            crate::core::registry::with_locked_registry_and_ledger(paths, |cfg, led| {
+                let policy = cfg.settings.mount_policy;
+                cfg.skills.insert(skill_id.to_owned(), entry);
+                let _ = refresh_copied_mounts_for_skill(
+                    paths,
+                    &cfg.skills,
+                    &cfg.skill_sources,
+                    &mut led.skill_mounts,
+                    &mut led.managed_skills,
+                    policy,
+                    skill_id,
+                )?;
+                Ok(())
+            })?;
+        *config = fresh_cfg;
+        *ledger = fresh_ledger;
     }
     Ok(updated_sha)
 }
@@ -588,32 +601,57 @@ pub fn set_mcp_agents_enabled(
         .cloned()
         .with_context(|| format!("未找到已纳管的 MCP 服务 `{server_id}`"))?;
 
+    let mut mutated_any = false;
     for &agent in agents {
         let adapter = adapter_for(agent);
         if enabled {
             if !agent.supports_mcp() {
+                if mutated_any {
+                    let _ = ledger.save(paths);
+                    let _ = config.save(paths);
+                }
                 bail!("客户端 `{}` 不支持 MCP 服务", agent.display_name());
             }
             if entry_snapshot.transport == McpTransport::Sse && !agent.supports_sse() {
+                if mutated_any {
+                    let _ = ledger.save(paths);
+                    let _ = config.save(paths);
+                }
                 bail!(
                     "客户端 `{}` 不支持旧版 HTTP SSE 协议（请改用 Streamable HTTP 或 Stdio 桥接）",
                     agent.display_name()
                 );
             }
-            adapter.upsert_or_remove_mcp(paths, server_id, Some(&entry_snapshot), retention)?;
+            if let Err(err) =
+                adapter.upsert_or_remove_mcp(paths, server_id, Some(&entry_snapshot), retention)
+            {
+                if mutated_any {
+                    let _ = ledger.save(paths);
+                    let _ = config.save(paths);
+                }
+                return Err(err);
+            }
             ledger.record_mcp(agent, server_id);
             if let Some(entry) = config.mcp_servers.get_mut(server_id) {
                 entry.agents.insert(agent);
             }
+            mutated_any = true;
         } else {
             let owned = ledger.owns_mcp(agent, server_id) || entry_snapshot.agents.contains(&agent);
-            if owned {
-                adapter.upsert_or_remove_mcp(paths, server_id, None, retention)?;
+            if owned
+                && let Err(err) = adapter.upsert_or_remove_mcp(paths, server_id, None, retention)
+            {
+                if mutated_any {
+                    let _ = ledger.save(paths);
+                    let _ = config.save(paths);
+                }
+                return Err(err);
             }
             ledger.unrecord_mcp(agent, server_id);
             if let Some(entry) = config.mcp_servers.get_mut(server_id) {
                 entry.agents.remove(&agent);
             }
+            mutated_any = true;
         }
     }
 
@@ -804,6 +842,11 @@ pub fn inspect_host_agents(
         let mut managed_skills = Vec::new();
         let mut unmanaged_skills = Vec::new();
         for disc in adapter.scan_skills_dir(paths) {
+            if is_managed_workflow_skill_artifact(
+                paths, config, ledger, agent, &disc.id, &disc.path,
+            ) {
+                continue;
+            }
             let is_managed = is_discovered_skill_managed(
                 paths,
                 config,
@@ -871,10 +914,7 @@ pub fn inspect_host_agents(
                             kind: McpDriftKind::DisabledExternally,
                             detail: "该 MCP 服务在宿主配置中被手动禁用".to_string(),
                         }),
-                        Some(actual)
-                            if actual.entry.semantic_signature()
-                                != declared.semantic_signature() =>
-                        {
+                        Some(actual) if !actual.entry.matches_for_agent(declared, agent) => {
                             drifted_mcps.push(McpDriftItem {
                                 server_id: mcp_id.clone(),
                                 kind: McpDriftKind::ModifiedExternally,
@@ -929,6 +969,44 @@ pub fn inspect_host_agents(
         total_drifted_mcps,
         total_parse_errors,
     }
+}
+
+fn is_managed_workflow_skill_artifact(
+    paths: &PreenPaths,
+    config: &PreenConfig,
+    ledger: &OwnershipLedger,
+    agent: AgentId,
+    skill_id: &str,
+    disc_path: &Path,
+) -> bool {
+    if config.skills.contains_key(skill_id) {
+        return false;
+    }
+    let disc_canon = fs::canonicalize(disc_path).ok();
+    if let Some(wf_map) = ledger.managed_workflows.get(&agent) {
+        for rec in wf_map.values() {
+            if let Some(parent) = rec.artifact_path.parent() {
+                if parent == disc_path {
+                    return true;
+                }
+                if let (Some(dc), Ok(pc)) = (disc_canon.as_ref(), fs::canonicalize(parent))
+                    && dc == &pc
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(wf_id) = skill_id.strip_prefix("flow-")
+        && (config.workflows.contains_key(wf_id)
+            || paths
+                .workflows_store_dir()
+                .join(format!("{wf_id}.toml"))
+                .is_file())
+    {
+        return true;
+    }
+    false
 }
 
 fn is_discovered_skill_managed(
@@ -1074,6 +1152,11 @@ pub fn plan_auto_configure(
                 continue;
             }
             for disc in adapter_for(agent).scan_skills_dir(paths) {
+                if is_managed_workflow_skill_artifact(
+                    paths, config, ledger, agent, &disc.id, &disc.path,
+                ) {
+                    continue;
+                }
                 if validate_safe_slug(&disc.id).is_err() {
                     plan.warnings.push(format!(
                         "跳过 {} 中的非法技能目录名：`{}`",
@@ -1217,7 +1300,7 @@ pub fn plan_auto_configure(
                     if existing.agents.contains(&agent) {
                         continue;
                     }
-                    if existing.semantic_signature() == read_srv.entry.semantic_signature() {
+                    if existing.matches_for_agent(&read_srv.entry, agent) {
                         if !read_srv.disabled {
                             existing.agents.insert(agent);
                             plan.affected_agents.insert(agent);
@@ -1401,7 +1484,7 @@ pub fn plan_auto_configure(
                 let incoming_summary = paths.shorten_home(&item.target_path);
                 let host_is_dir = fs::symlink_metadata(&item.target_path)
                     .ok()
-                    .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                    .is_some_and(|m| !crate::platform::is_link_or_junction(&m) && m.is_dir());
 
                 match options.conflict_strategy {
                     ConflictStrategy::PreferPreen => {
@@ -1585,7 +1668,7 @@ pub fn plan_auto_configure(
                     continue;
                 }
                 if let Some(host_srv) = host_mcps_by_agent.get(&agent).and_then(|m| m.get(mcp_id))
-                    && host_srv.entry.semantic_signature() != entry.semantic_signature()
+                    && !host_srv.entry.matches_for_agent(entry, agent)
                     && options.conflict_strategy != ConflictStrategy::PreferPreen
                 {
                     continue;
@@ -1669,7 +1752,17 @@ pub fn execute_auto_configure(
                 continue;
             }
             for disc in adapter_for(agent).scan_skills_dir(paths) {
+                if is_managed_workflow_skill_artifact(
+                    paths, config, ledger, agent, &disc.id, &disc.path,
+                ) {
+                    continue;
+                }
                 if validate_safe_slug(&disc.id).is_err() {
+                    continue;
+                }
+                if is_managed_workflow_skill_artifact(
+                    paths, config, ledger, agent, &disc.id, &disc.path,
+                ) {
                     continue;
                 }
                 if config
@@ -1742,6 +1835,48 @@ pub fn execute_auto_configure(
                                     Some(&renamed),
                                     Vec::new(),
                                 ) {
+                                    if let Ok(bak) = backup_skill_dir(
+                                        paths,
+                                        agent.as_str(),
+                                        &disc.id,
+                                        &disc.path,
+                                    ) {
+                                        report.backups_created.push(bak);
+                                    }
+                                    let new_src = resolve_skill_entry_dir(
+                                        paths,
+                                        &new_id,
+                                        &new_entry,
+                                        &config.skill_sources,
+                                    );
+                                    let new_canon =
+                                        fs::canonicalize(&new_src).unwrap_or(new_src.clone());
+                                    if let Some(skills_root) = adapter_for(agent).skills_dir(paths)
+                                    {
+                                        let renamed_target = skills_root.join(&new_id);
+                                        if let Ok(mk) = mount_skill_directory(
+                                            &new_canon,
+                                            &renamed_target,
+                                            &new_id,
+                                            policy,
+                                            true,
+                                        ) {
+                                            let hash = compute_skill_content_hash(&new_canon)
+                                                .unwrap_or_default();
+                                            ledger.record_skill_mount(
+                                                SkillTarget::Agent(agent),
+                                                &new_id,
+                                                ManagedMountRecord {
+                                                    mount_kind: mk,
+                                                    source_dir: new_canon,
+                                                    content_hash: hash,
+                                                    updated_at: Utc::now(),
+                                                },
+                                            );
+                                            let _ =
+                                                crate::platform::remove_entry_no_follow(&disc.path);
+                                        }
+                                    }
                                     new_entry.agents.insert(agent);
                                     config.skills.insert(new_id.clone(), new_entry);
                                     report.imported_skills.push(new_id);
@@ -1873,7 +2008,7 @@ pub fn execute_auto_configure(
                 }
 
                 if let Some(existing) = config.mcp_servers.get_mut(&mcp_id) {
-                    if existing.semantic_signature() == read_srv.entry.semantic_signature() {
+                    if existing.matches_for_agent(&read_srv.entry, agent) {
                         if !read_srv.disabled && existing.agents.insert(agent) {
                             ledger.record_mcp(agent, &mcp_id);
                             dirty = true;
@@ -1895,6 +2030,14 @@ pub fn execute_auto_configure(
                                     unique_renamed_mcp_key(&mcp_id, agent, &config.mcp_servers);
                                 let mut entry = read_srv.entry;
                                 if !read_srv.disabled {
+                                    adapter_for(agent).upsert_or_remove_mcp(
+                                        paths,
+                                        &renamed,
+                                        Some(&entry),
+                                        retention,
+                                    )?;
+                                    adapter_for(agent)
+                                        .upsert_or_remove_mcp(paths, &mcp_id, None, retention)?;
                                     entry.agents.insert(agent);
                                     ledger.record_mcp(agent, &renamed);
                                 }
@@ -1924,8 +2067,24 @@ pub fn execute_auto_configure(
                                     ledger.record_mcp(agent, &mcp_id);
                                 }
                                 let mut replacement = read_srv.entry;
-                                replacement.agents = merged_agents;
+                                replacement.agents = merged_agents.clone();
                                 replacement.description = existing.description.clone();
+                                for &peer in &merged_agents {
+                                    if peer != agent
+                                        && !broken_agents.contains(&peer)
+                                        && !(replacement.transport == McpTransport::Sse
+                                            && !peer.supports_sse())
+                                    {
+                                        adapter_for(peer).upsert_or_remove_mcp(
+                                            paths,
+                                            &mcp_id,
+                                            Some(&replacement),
+                                            retention,
+                                        )?;
+                                        ledger.record_mcp(peer, &mcp_id);
+                                        report.synced_mcps += 1;
+                                    }
+                                }
                                 *existing = replacement;
                                 report.imported_mcps.push(mcp_id);
                                 dirty = true;
@@ -2014,7 +2173,7 @@ pub fn execute_auto_configure(
                 };
                 let host_is_dir = fs::symlink_metadata(&act.target_path)
                     .ok()
-                    .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                    .is_some_and(|m| !crate::platform::is_link_or_junction(&m) && m.is_dir());
 
                 match options.conflict_strategy {
                     ConflictStrategy::PreferPreen => {
@@ -2204,8 +2363,7 @@ pub fn execute_auto_configure(
                     }
                     Some(actual)
                         if !actual.disabled
-                            && actual.entry.semantic_signature()
-                                != declared.semantic_signature() =>
+                            && !actual.entry.matches_for_agent(&declared, agent) =>
                     {
                         if options.conflict_strategy == ConflictStrategy::PreferPreen {
                             adapter_for(agent).upsert_or_remove_mcp(
@@ -2291,7 +2449,7 @@ pub fn execute_auto_configure(
                 }
                 if let Ok(host_map) = adapter_for(agent).read_mcp_servers_detailed(paths)
                     && let Some(existing_host) = host_map.get(&mcp_id)
-                    && existing_host.entry.semantic_signature() != entry.semantic_signature()
+                    && !existing_host.entry.matches_for_agent(&entry, agent)
                     && options.conflict_strategy != ConflictStrategy::PreferPreen
                 {
                     continue;

@@ -323,12 +323,11 @@ pub fn run_agent_command(cli_json: bool, paths: &PreenPaths, action: AgentComman
                         && full_reset
                         && out.ok
                         && let Some(adapter_id) = item.id.linked_adapter()
-                        && let (Ok(mut cfg), Ok(mut led)) = (
-                            PreenConfig::load_or_default(paths),
-                            OwnershipLedger::load_or_default(paths),
-                        )
                     {
-                        let _ = detach_agent_bindings(paths, &mut cfg, &mut led, adapter_id);
+                        let _ = crate::core::registry::with_locked_registry_and_ledger(
+                            paths,
+                            |cfg, led| detach_agent_bindings(paths, cfg, led, adapter_id),
+                        );
                     }
                     out
                 })
@@ -350,6 +349,9 @@ pub fn run_agent_command(cli_json: bool, paths: &PreenPaths, action: AgentComman
                         println!("{}", out.output_log);
                     }
                 }
+            }
+            if outcomes.iter().any(|o| !o.ok) {
+                return Err(crate::cli::SilentExitError(1).into());
             }
         }
     }

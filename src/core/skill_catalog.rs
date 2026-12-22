@@ -448,7 +448,7 @@ pub fn scan_directory_for_skills(
         let sym_meta = fs::symlink_metadata(root).ok();
         let is_symlink = sym_meta
             .as_ref()
-            .is_some_and(|m| m.file_type().is_symlink());
+            .is_some_and(crate::platform::is_link_or_junction);
         let symlink_target = if is_symlink {
             fs::read_link(root).ok()
         } else {
@@ -528,7 +528,7 @@ fn scan_dir_inner(
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let is_symlink = sym_meta.file_type().is_symlink();
+        let is_symlink = crate::platform::is_link_or_junction(&sym_meta);
         let symlink_target = if is_symlink {
             fs::read_link(&path).ok()
         } else {
@@ -645,6 +645,14 @@ pub fn build_skill_catalog(
     let mut all_locations: Vec<ScannedSkillLocation> = Vec::new();
     let mut broken_symlinks: Vec<ScannedSkillLocation> = Vec::new();
 
+    let workflows_dir = paths.workflows_store_dir();
+    let is_compiled_workflow_skill = |skill_id: &str| -> bool {
+        !managed_skills.contains_key(skill_id)
+            && skill_id
+                .strip_prefix("flow-")
+                .is_some_and(|wf_id| workflows_dir.join(format!("{wf_id}.toml")).is_file())
+    };
+
     for dir_entry in &directories {
         if !dir_entry.enabled || !dir_entry.exists {
             continue;
@@ -655,7 +663,7 @@ pub fn build_skill_catalog(
             max_depth: usize::from(dir_entry.max_depth.clamp(1, 5)),
             allow_root_skill,
             include_broken_symlinks: true,
-            compute_hash: true,
+            compute_hash: false,
         };
         let scanned = scan_directory_for_skills(
             &dir_entry.path,
@@ -664,12 +672,30 @@ pub fn build_skill_catalog(
             &opts,
         );
         for loc in scanned {
+            if loc.scope == SkillScope::Global && is_compiled_workflow_skill(&loc.id) {
+                continue;
+            }
             if loc.is_broken_symlink {
                 broken_symlinks.push(loc);
             } else {
                 all_locations.push(loc);
             }
         }
+    }
+
+    // Deduplicate SHA-256 computation across symlinked mounts pointing to the same canonical directory
+    let mut hash_cache: std::collections::HashMap<PathBuf, Option<String>> =
+        std::collections::HashMap::new();
+    for loc in &mut all_locations {
+        let key = loc
+            .canonical_dir
+            .clone()
+            .unwrap_or_else(|| loc.path.clone());
+        let cached = hash_cache
+            .entry(key.clone())
+            .or_insert_with(|| compute_skill_content_hash(&key).ok())
+            .clone();
+        loc.content_hash = cached;
     }
 
     // Group discovered valid locations by `(scope, id)`

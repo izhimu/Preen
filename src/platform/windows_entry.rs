@@ -19,13 +19,28 @@ pub fn configure_windows_gpui_defaults() {
     // `GPUI_DISABLE_DIRECT_COMPOSITION=1`.
 }
 
+#[cfg(all(windows, feature = "gui"))]
+fn has_non_handoff_cli_args() -> bool {
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        if arg == "--after-update-pid" {
+            let _ = it.next();
+            continue;
+        }
+        if arg.starts_with("--after-update-pid=") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Re-attaches to the parent console on Windows when `preen.exe` is invoked with CLI arguments
 /// and stdout/stderr are not already redirected pipes.
 #[cfg(all(windows, feature = "gui"))]
 #[allow(unsafe_code)]
 pub fn attach_windows_parent_console_if_cli() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
+    if !has_non_handoff_cli_args() {
         return;
     }
 
@@ -87,7 +102,7 @@ fn is_windows_gui_invocation_without_console() -> bool {
     if has_console {
         return false;
     }
-    std::env::args().nth(1).is_none()
+    !has_non_handoff_cli_args()
 }
 
 #[cfg(all(windows, feature = "gui"))]

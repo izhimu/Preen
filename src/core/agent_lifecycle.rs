@@ -22,12 +22,17 @@ use crate::{
 const MAX_CONFIG_BACKUP_BYTES: u64 = 2 * 1024 * 1024;
 const SNAPSHOT_CONFIG_NAMES: &[&str] = &[
     "settings.json",
+    "mcp.json",
+    "mcp_config.json",
+    "claude_desktop_config.json",
     "config.toml",
     "opencode.json",
+    "opencode.jsonc",
     "openclaw.json",
     ".claude.json",
     "config.yml",
     "models.json",
+    "models.yml",
     ".aider.conf.yml",
 ];
 
@@ -124,7 +129,11 @@ fn execute_planned_command(paths: &PreenPaths, cmd: &PlannedCommand) -> (bool, S
     crate::platform::configure_hidden_process(&mut proc);
     proc.args(&cmd.args).env("PATH", augmented);
 
-    match proc.output() {
+    match crate::platform::run_command_with_timeout(
+        proc,
+        std::time::Duration::from_secs(180),
+        &cmd.display,
+    ) {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -638,46 +647,76 @@ fn collect_clean_targets(
             }
         }
         AgentCleanMode::FullReset { include_workspaces } => {
-            // Collect protected paths (`WorkspaceData` when `!include_workspaces`, and
-            // `RuntimePackages` so resetting user config doesn't break a standalone binary).
-            let protected: Vec<PathBuf> = item
-                .data_paths
-                .iter()
-                .filter(|dp| {
-                    dp.exists
-                        && match dp.category {
-                            AgentDataCategory::RuntimePackages => true,
-                            AgentDataCategory::WorkspaceData => !include_workspaces,
-                            _ => false,
-                        }
-                })
-                .map(|dp| dp.path.clone())
-                .collect();
+            // Protect general-purpose desktop editors (`VS Code`, `Cursor`, `Windsurf`, `Zed`)
+            // from having their entire non-AI editor profile (`User/settings.json`, keybindings,
+            // snippets, workspaces) wiped out! For shared desktop IDEs, only reset AI dot-dirs
+            // (`~/.copilot`, `~/.cursor`, `~/.codeium/windsurf`) plus `CacheAndLogs` &
+            // `HistoryAndSessions` (while `detach_agent_bindings` cleans managed MCP keys).
+            if matches!(
+                item.id,
+                ManagedAgentId::VsCode
+                    | ManagedAgentId::Cursor
+                    | ManagedAgentId::Windsurf
+                    | ManagedAgentId::Zed
+            ) {
+                for dp in &item.data_paths {
+                    if !dp.exists || !dp.direct_cleanable || !dp.path.starts_with(&paths.home_dir) {
+                        continue;
+                    }
+                    let is_ai_dot_dir = dp.path == paths.home_dir.join(".copilot")
+                        || dp.path == paths.home_dir.join(".cursor")
+                        || dp.path == paths.home_dir.join(".codeium").join("windsurf");
+                    let should_clean = is_ai_dot_dir
+                        || matches!(
+                            dp.category,
+                            AgentDataCategory::CacheAndLogs | AgentDataCategory::HistoryAndSessions
+                        );
+                    if should_clean {
+                        targets.push(dp.path.clone());
+                    }
+                }
+            } else {
+                // Collect protected paths (`WorkspaceData` when `!include_workspaces`, and
+                // `RuntimePackages` so resetting user config doesn't break a standalone binary).
+                let protected: Vec<PathBuf> = item
+                    .data_paths
+                    .iter()
+                    .filter(|dp| {
+                        dp.exists
+                            && match dp.category {
+                                AgentDataCategory::RuntimePackages => true,
+                                AgentDataCategory::WorkspaceData => !include_workspaces,
+                                _ => false,
+                            }
+                    })
+                    .map(|dp| dp.path.clone())
+                    .collect();
 
-            for root in &item.root_data_dirs {
-                if fs::symlink_metadata(root).is_err() || !root.starts_with(&paths.home_dir) {
-                    continue;
-                }
-                if protected.iter().any(|p| p == root) {
-                    continue;
-                }
-                // If any protected path lives inside `root`, delete non-protected children
-                // individually instead of nuking `root` wholesale.
-                let has_nested_protected = protected.iter().any(|p| p.starts_with(root));
-                if has_nested_protected {
-                    if let Ok(rd) = fs::read_dir(root) {
-                        for entry in rd.flatten() {
-                            let child = entry.path();
-                            let child_is_protected = protected
-                                .iter()
-                                .any(|prot| prot == &child || prot.starts_with(&child));
-                            if !child_is_protected {
-                                targets.push(child);
+                for root in &item.root_data_dirs {
+                    if fs::symlink_metadata(root).is_err() || !root.starts_with(&paths.home_dir) {
+                        continue;
+                    }
+                    if protected.iter().any(|p| p == root) {
+                        continue;
+                    }
+                    // If any protected path lives inside `root`, delete non-protected children
+                    // individually instead of nuking `root` wholesale.
+                    let has_nested_protected = protected.iter().any(|p| p.starts_with(root));
+                    if has_nested_protected {
+                        if let Ok(rd) = fs::read_dir(root) {
+                            for entry in rd.flatten() {
+                                let child = entry.path();
+                                let child_is_protected = protected
+                                    .iter()
+                                    .any(|prot| prot == &child || prot.starts_with(&child));
+                                if !child_is_protected {
+                                    targets.push(child);
+                                }
                             }
                         }
+                    } else {
+                        targets.push(root.clone());
                     }
-                } else {
-                    targets.push(root.clone());
                 }
             }
         }
@@ -705,7 +744,7 @@ fn snapshot_agent_configs_before_reset(
         let Ok(meta) = fs::symlink_metadata(root) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if crate::platform::is_link_or_junction(&meta) {
             continue;
         }
         if meta.is_file() {
@@ -720,7 +759,12 @@ fn snapshot_agent_configs_before_reset(
         }
         if meta.is_dir() {
             for &cfg_name in SNAPSHOT_CONFIG_NAMES {
-                for candidate in [root.join(cfg_name), root.join("agent").join(cfg_name)] {
+                for candidate in [
+                    root.join(cfg_name),
+                    root.join("agent").join(cfg_name),
+                    root.join("User").join(cfg_name),
+                    root.join("settings").join(cfg_name),
+                ] {
                     if let Ok(cmeta) = fs::symlink_metadata(&candidate)
                         && cmeta.is_file()
                         && cmeta.len() <= MAX_CONFIG_BACKUP_BYTES

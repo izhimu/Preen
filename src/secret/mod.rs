@@ -55,18 +55,59 @@ pub fn extract_bearer_env_var(value: &str) -> Option<&str> {
     extract_pure_env_var(trimmed[7..].trim())
 }
 
+/// Normalizes an Agent's native env/header map entry `(key, value)` into Preen's canonical
+/// `${env:VAR}` form, preventing Oh My Pi (`OmpNative`) from misinterpreting ordinary uppercase
+/// literals (like `"LOG_LEVEL": "INFO"` or `"REGION": "US_EAST_1"`) as environment references.
+pub fn normalize_env_map_entry_from(key: &str, input: &str, source: EnvVarSyntax) -> String {
+    if matches!(source, EnvVarSyntax::OmpNative) {
+        let trimmed = input.trim();
+        if let Some(cmd) = trimmed.strip_prefix('!').map(str::trim) {
+            if let Some(var) = parse_omp_bearer_shell_var(cmd) {
+                return format!("Bearer ${{env:{var}}}");
+            }
+            if let Some(var) = parse_omp_plain_shell_var(cmd) {
+                return format!("${{env:{var}}}");
+            }
+        }
+        if is_upper_env_name(trimmed)
+            && (trimmed == key.trim()
+                || (trimmed.contains('_')
+                    && (is_sensitive_key(key)
+                        || is_sensitive_key(trimmed)
+                        || trimmed.ends_with("_URL")
+                        || trimmed.ends_with("_URI")
+                        || trimmed.ends_with("_HOST")
+                        || trimmed.ends_with("_ID"))))
+        {
+            return format!("${{env:{trimmed}}}");
+        }
+        return normalize_env_placeholders_from(input, EnvVarSyntax::DollarBrace);
+    }
+    normalize_env_placeholders_from(input, source)
+}
+
 /// Normalizes an Agent's native env placeholder syntax into Preen's canonical `${env:VAR}` form.
 /// Preserves VS Code `${input:...}` / `${workspaceFolder}` variables and `${VAR:-default}` fallbacks.
 pub fn normalize_env_placeholders_from(input: &str, source: EnvVarSyntax) -> String {
     if matches!(source, EnvVarSyntax::OmpNative) {
         let trimmed = input.trim();
-        if is_upper_env_name(trimmed) {
-            return format!("${{env:{trimmed}}}");
+        if let Some(cmd) = trimmed.strip_prefix('!').map(str::trim) {
+            if let Some(var) = parse_omp_bearer_shell_var(cmd) {
+                return format!("Bearer ${{env:{var}}}");
+            }
+            if let Some(var) = parse_omp_plain_shell_var(cmd) {
+                return format!("${{env:{var}}}");
+            }
         }
-        if let Some(cmd) = trimmed.strip_prefix('!').map(str::trim)
-            && let Some(var) = parse_omp_bearer_shell_var(cmd)
+        if is_upper_env_name(trimmed)
+            && trimmed.contains('_')
+            && (is_sensitive_key(trimmed)
+                || trimmed.ends_with("_URL")
+                || trimmed.ends_with("_URI")
+                || trimmed.ends_with("_HOST")
+                || trimmed.ends_with("_ID"))
         {
-            return format!("Bearer ${{env:{var}}}");
+            return format!("${{env:{trimmed}}}");
         }
     }
 
@@ -104,8 +145,8 @@ pub fn normalize_env_placeholders_from(input: &str, source: EnvVarSyntax) -> Str
             }
         }
 
-        // 3. Claude / Gemini / Kiro `${VAR}` -> `${env:VAR}`
-        if matches!(source, EnvVarSyntax::DollarBrace)
+        // 3. Claude / Gemini / Kiro / Pi / OMP `${VAR}` -> `${env:VAR}`
+        if matches!(source, EnvVarSyntax::DollarBrace | EnvVarSyntax::OmpNative)
             && input[i..].starts_with("${")
             && !input[i..].starts_with("${env:")
             && !input[i..].starts_with("${input:")
@@ -365,6 +406,24 @@ fn is_pure_env_reference(s: &str) -> bool {
         return is_pure_placeholder(rest.trim());
     }
     false
+}
+
+fn parse_omp_plain_shell_var(cmd: &str) -> Option<&str> {
+    if let Some(rest) = cmd
+        .strip_prefix("printf '%s' ")
+        .or_else(|| cmd.strip_prefix("printf \"%s\" "))
+        .or_else(|| cmd.strip_prefix("echo "))
+    {
+        let var = rest
+            .trim()
+            .trim_matches('"')
+            .strip_prefix('$')
+            .map(|v| v.trim_start_matches('{').trim_end_matches('}'))?;
+        if is_valid_env_name(var) {
+            return Some(var);
+        }
+    }
+    None
 }
 
 fn parse_omp_bearer_shell_var(cmd: &str) -> Option<&str> {

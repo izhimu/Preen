@@ -19,8 +19,8 @@ use crate::{
     },
     platform::{PreenPaths, atomic_write_with_backup},
     secret::{
-        EnvVarSyntax, normalize_env_placeholders, normalize_env_placeholders_from,
-        translate_env_placeholders,
+        EnvVarSyntax, normalize_env_map_entry_from, normalize_env_placeholders,
+        normalize_env_placeholders_from, translate_env_placeholders,
     },
 };
 
@@ -215,13 +215,21 @@ pub fn read_json_mcp_servers_with_schema(
     let Some(servers_obj) = root.get(schema.root_key).and_then(Value::as_object) else {
         return Ok(BTreeMap::new());
     };
+    let top_disabled: std::collections::HashSet<&str> = root
+        .get("disabledServers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
 
     let mut out = BTreeMap::new();
     for (name, val) in servers_obj {
         let Some(obj) = val.as_object() else {
             continue;
         };
-        if let Some(parsed) = parse_json_mcp_object_detailed(obj, schema) {
+        if let Some(mut parsed) = parse_json_mcp_object_detailed(obj, schema) {
+            if top_disabled.contains(name.as_str()) {
+                parsed.disabled = true;
+            }
             out.insert(name.clone(), parsed);
         }
     }
@@ -243,6 +251,12 @@ pub fn parse_json_mcp_object_detailed(
     let url = obj.get("url").and_then(Value::as_str);
     let any_url = http_url.or(server_url).or(url);
 
+    let inline_syntax = if matches!(schema.env_syntax, EnvVarSyntax::OmpNative) {
+        EnvVarSyntax::DollarBrace
+    } else {
+        schema.env_syntax
+    };
+
     // Support Zed legacy `{ "command": { "path": "...", "args": [...], "env": {...} } }`
     let (mut command, mut args, mut env) = if schema.accept_zed_nested_command
         && let Some(cmd_obj) = obj.get("command").and_then(Value::as_object)
@@ -250,23 +264,23 @@ pub fn parse_json_mcp_object_detailed(
         let path = cmd_obj
             .get("path")
             .and_then(Value::as_str)
-            .map(|s| normalize_env_placeholders_from(s, schema.env_syntax));
-        let nested_args = extract_string_array(cmd_obj.get("args"), schema.env_syntax);
+            .map(|s| normalize_env_placeholders_from(s, inline_syntax));
+        let nested_args = extract_string_array(cmd_obj.get("args"), inline_syntax);
         let nested_env = extract_string_map(cmd_obj.get("env"), schema.env_syntax);
         (path, nested_args, nested_env)
     } else {
         let cmd = obj
             .get("command")
             .and_then(Value::as_str)
-            .map(|s| normalize_env_placeholders_from(s, schema.env_syntax));
-        let top_args = extract_string_array(obj.get("args"), schema.env_syntax);
+            .map(|s| normalize_env_placeholders_from(s, inline_syntax));
+        let top_args = extract_string_array(obj.get("args"), inline_syntax);
         let top_env = extract_string_map(obj.get("env"), schema.env_syntax);
         (cmd, top_args, top_env)
     };
 
     // Merge top-level args/env if Zed mixed nested command with top-level overrides
     if args.is_empty() {
-        args = extract_string_array(obj.get("args"), schema.env_syntax);
+        args = extract_string_array(obj.get("args"), inline_syntax);
     }
     if env.is_empty() {
         env = extract_string_map(obj.get("env"), schema.env_syntax);
@@ -279,7 +293,7 @@ pub fn parse_json_mcp_object_detailed(
         let mut parts = cmd_arr
             .iter()
             .filter_map(Value::as_str)
-            .map(|s| normalize_env_placeholders_from(s, schema.env_syntax));
+            .map(|s| normalize_env_placeholders_from(s, inline_syntax));
         if let Some(first) = parts.next() {
             command = Some(first);
             args = parts.collect();
@@ -320,7 +334,7 @@ pub fn parse_json_mcp_object_detailed(
     };
 
     let headers = extract_string_map(obj.get("headers"), schema.env_syntax);
-    let normalized_url = any_url.map(|u| normalize_env_placeholders_from(u, schema.env_syntax));
+    let normalized_url = any_url.map(|u| normalize_env_placeholders_from(u, inline_syntax));
 
     Some(ReadMcpServer {
         entry: McpServerEntry {
@@ -376,6 +390,17 @@ pub fn mutate_json_mcp_server_with_schema(
         }
     };
 
+    let mut cleared_from_top_disabled = false;
+    if entry.is_some()
+        && let Some(disabled_arr) = root_map
+            .get_mut("disabledServers")
+            .and_then(Value::as_array_mut)
+    {
+        let before = disabled_arr.len();
+        disabled_arr.retain(|v| v.as_str() != Some(server_id));
+        cleared_from_top_disabled = disabled_arr.len() != before;
+    }
+
     let updated_servers_value = match entry {
         Some(spec) => {
             let servers_entry = root_map
@@ -414,8 +439,18 @@ pub fn mutate_json_mcp_server_with_schema(
         }
     };
 
+    let mut base_raw = existing_raw.clone();
+    if cleared_from_top_disabled
+        && let Some(disabled_val) = root_map.get("disabledServers")
+        && let Some(spliced) =
+            try_splice_top_level_jsonc_member(&base_raw, "disabledServers", disabled_val)
+        && parse_jsonc_value(&spliced).is_ok()
+    {
+        base_raw = spliced;
+    }
+
     let rendered = render_jsonc_preserving_comments(
-        &existing_raw,
+        &base_raw,
         schema.root_key,
         &updated_servers_value,
         &root_map,
@@ -428,6 +463,38 @@ pub fn mutate_json_mcp_server_with_schema(
 /// comments (`//`, `/* */`), trailing commas, and formatting on every other top-level key intact.
 /// Falls back to clean `serde_json::to_string_pretty` only when `existing_raw` has no comments or
 /// if surgical splicing cannot produce a valid JSONC document.
+fn jsonc_has_real_comments(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn render_jsonc_preserving_comments(
     existing_raw: &str,
     root_key: &str,
@@ -435,7 +502,7 @@ pub fn render_jsonc_preserving_comments(
     full_fallback_root: &Map<String, Value>,
 ) -> Result<String> {
     if !existing_raw.trim().is_empty()
-        && (existing_raw.contains("//") || existing_raw.contains("/*"))
+        && jsonc_has_real_comments(existing_raw)
         && let Some(spliced) =
             try_splice_top_level_jsonc_member(existing_raw, root_key, updated_member)
         && parse_jsonc_value(&spliced).is_ok()
@@ -620,6 +687,37 @@ fn try_splice_top_level_jsonc_member(
         let val_end = skip_jsonc_value(val_start)?;
 
         if key_name == target_key {
+            let existing_slice = &raw[val_start..val_end];
+            if jsonc_has_real_comments(existing_slice)
+                && let (Some(new_obj), Ok(Value::Object(old_obj))) =
+                    (new_val.as_object(), parse_jsonc_value(existing_slice))
+                && old_obj.keys().all(|k| new_obj.contains_key(k))
+            {
+                let mut cur_slice = existing_slice.to_string();
+                let mut all_ok = true;
+                for (sub_k, sub_v) in new_obj {
+                    if old_obj.get(sub_k) == Some(sub_v) {
+                        continue;
+                    }
+                    if let Some(next_slice) =
+                        try_splice_top_level_jsonc_member(&cur_slice, sub_k, sub_v)
+                    {
+                        cur_slice = next_slice;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    let mut out = String::with_capacity(raw.len() + cur_slice.len());
+                    out.push_str(&raw[..val_start]);
+                    out.push_str(&cur_slice);
+                    out.push_str(&raw[val_end..]);
+                    if parse_jsonc_value(&out).is_ok() {
+                        return Some(out);
+                    }
+                }
+            }
             let indented_val = indent_multiline_json(&pretty_val, &detected_indent);
             let mut out = String::with_capacity(raw.len() + indented_val.len());
             out.push_str(&raw[..val_start]);
@@ -646,18 +744,26 @@ fn try_splice_top_level_jsonc_member(
 
     if let Some(prev_val_end) = last_value_end {
         if saw_trailing_comma_after_last {
-            // Keep everything (including any trailing comments) up to the line before `}`
-            let insert_at = raw[..root_close_pos]
-                .rfind('\n')
-                .map(|nl| nl + 1)
-                .unwrap_or(root_close_pos);
-            out.push_str(&raw[..insert_at]);
-            out.push_str(&detected_indent);
-            out.push_str(&key_json);
-            out.push_str(": ");
-            out.push_str(&indented_val);
-            out.push('\n');
-            out.push_str(&raw[insert_at..]);
+            let tail_before_close = &raw[prev_val_end..root_close_pos];
+            if let Some(nl_rel) = tail_before_close.rfind('\n') {
+                let insert_at = prev_val_end + nl_rel + 1;
+                out.push_str(&raw[..insert_at]);
+                out.push_str(&detected_indent);
+                out.push_str(&key_json);
+                out.push_str(": ");
+                out.push_str(&indented_val);
+                out.push('\n');
+                out.push_str(&raw[insert_at..]);
+            } else {
+                out.push_str(&raw[..root_close_pos]);
+                out.push('\n');
+                out.push_str(&detected_indent);
+                out.push_str(&key_json);
+                out.push_str(": ");
+                out.push_str(&indented_val);
+                out.push('\n');
+                out.push_str(&raw[root_close_pos..]);
+            }
         } else {
             // Insert `,` right after `prev_val_end` so any inline `// comment` after `prev_val_end` stays intact!
             out.push_str(&raw[..prev_val_end]);
@@ -706,7 +812,13 @@ pub fn apply_mcp_entry_to_json_object(
     entry: &McpServerEntry,
     schema: &JsonMcpSchema,
 ) {
-    let translate = |s: &str| translate_env_placeholders(s, schema.env_syntax);
+    let inline_syntax = if matches!(schema.env_syntax, EnvVarSyntax::OmpNative) {
+        EnvVarSyntax::DollarBrace
+    } else {
+        schema.env_syntax
+    };
+    let translate_inline = |s: &str| translate_env_placeholders(s, inline_syntax);
+    let translate_map_val = |s: &str| translate_env_placeholders(s, schema.env_syntax);
 
     match entry.transport {
         McpTransport::Stdio => {
@@ -738,7 +850,7 @@ pub fn apply_mcp_entry_to_json_object(
             }
 
             if let Some(cmd) = &entry.command {
-                obj.insert("command".into(), Value::String(translate(cmd)));
+                obj.insert("command".into(), Value::String(translate_inline(cmd)));
             } else {
                 obj.shift_remove("command");
             }
@@ -751,7 +863,7 @@ pub fn apply_mcp_entry_to_json_object(
                         entry
                             .args
                             .iter()
-                            .map(|a| Value::String(translate(a)))
+                            .map(|a| Value::String(translate_inline(a)))
                             .collect(),
                     ),
                 );
@@ -763,7 +875,7 @@ pub fn apply_mcp_entry_to_json_object(
                 let env_map: Map<String, Value> = entry
                     .env
                     .iter()
-                    .map(|(k, v)| (k.clone(), Value::String(translate(v))))
+                    .map(|(k, v)| (k.clone(), Value::String(translate_map_val(v))))
                     .collect();
                 obj.insert("env".into(), Value::Object(env_map));
             } else {
@@ -776,7 +888,7 @@ pub fn apply_mcp_entry_to_json_object(
             obj.shift_remove("args");
             obj.shift_remove("env");
 
-            let url_str = entry.url.as_deref().map(translate);
+            let url_str = entry.url.as_deref().map(translate_inline);
             match schema.write_style {
                 JsonTransportWriteStyle::Claude | JsonTransportWriteStyle::VsCodeServers => {
                     obj.shift_remove("httpUrl");
@@ -811,6 +923,16 @@ pub fn apply_mcp_entry_to_json_object(
                 JsonTransportWriteStyle::WindsurfServerUrl => {
                     obj.shift_remove("url");
                     obj.shift_remove("httpUrl");
+                    if entry.transport == McpTransport::Sse
+                        && !url_str.as_deref().is_some_and(|u| u.ends_with("/sse"))
+                    {
+                        obj.insert("type".into(), Value::String("sse".into()));
+                    } else if matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        Some("stdio" | "sse" | "http" | "streamable-http" | "streamableHttp")
+                    ) {
+                        obj.shift_remove("type");
+                    }
                     if let Some(u) = url_str {
                         obj.insert("serverUrl".into(), Value::String(u));
                     }
@@ -865,7 +987,7 @@ pub fn apply_mcp_entry_to_json_object(
                 let hdr_map: Map<String, Value> = entry
                     .headers
                     .iter()
-                    .map(|(k, v)| (k.clone(), Value::String(translate(v))))
+                    .map(|(k, v)| (k.clone(), Value::String(translate_map_val(v))))
                     .collect();
                 obj.insert("headers".into(), Value::Object(hdr_map));
             } else {
@@ -1182,7 +1304,7 @@ fn extract_string_map(val: Option<&Value>, syntax: EnvVarSyntax) -> BTreeMap<Str
     map.iter()
         .filter_map(|(k, v)| {
             v.as_str()
-                .map(|s| (k.clone(), normalize_env_placeholders_from(s, syntax)))
+                .map(|s| (k.clone(), normalize_env_map_entry_from(k, s, syntax)))
         })
         .collect()
 }

@@ -14,7 +14,7 @@ case $(uname -m) in
     *) exit 1 ;;
 esac
 build_dir=${CARGO_TARGET_DIR:-target}
-cargo build --release --locked --bin preen --target-dir "$build_dir"
+PREEN_RELEASE_BUILD=dmg cargo build --release --locked --bin preen --target-dir "$build_dir"
 binary="$build_dir/release/preen"
 [[ $("$binary" --version) == "Preen $version" ]]
 dest="$PWD/target/dist"

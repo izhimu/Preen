@@ -848,6 +848,50 @@ pub fn scan_agent_inventory_for_os(
     }
 }
 
+/// Millisecond-fast binary & desktop-bundle presence probe for `route pick` and `flow` commands,
+/// avoiding recursive directory size walks across hundreds of thousands of IDE cache files.
+pub fn scan_agent_presence_fast(paths: &PreenPaths) -> AgentInventorySnapshot {
+    let os = HostOs::current();
+    let bin_dirs = collect_candidate_bin_dirs(paths);
+    let mut items = Vec::with_capacity(ManagedAgentId::ALL.len());
+    let mut installed_count = 0usize;
+
+    for &agent in ManagedAgentId::ALL {
+        let binaries = discover_agent_binaries(agent, &bin_dirs, os);
+        let desktop_app_present = detect_desktop_app_bundle(paths, agent, os);
+        let presence = if !binaries.is_empty() || desktop_app_present {
+            installed_count += 1;
+            AgentPresence::Installed
+        } else {
+            AgentPresence::NotInstalled
+        };
+        let can_uninstall_binary = binaries
+            .first()
+            .is_some_and(|primary| supports_uninstall_via_channel(paths, agent, primary));
+        items.push(AgentInventoryItem {
+            id: agent,
+            presence,
+            binaries,
+            root_data_dirs: Vec::new(),
+            data_paths: Vec::new(),
+            total_data_bytes: 0,
+            reclaimable_slim_bytes: 0,
+            reclaimable_with_sessions_bytes: 0,
+            can_uninstall_binary,
+        });
+    }
+
+    AgentInventorySnapshot {
+        scanned_at: Utc::now().to_rfc3339(),
+        probed_versions: false,
+        items,
+        installed_count,
+        residual_count: 0,
+        total_data_bytes: 0,
+        total_reclaimable_slim_bytes: 0,
+    }
+}
+
 fn inspect_single_agent(
     paths: &PreenPaths,
     os: HostOs,
@@ -969,7 +1013,7 @@ fn discover_agent_binaries(
                     continue;
                 }
                 let is_symlink = fs::symlink_metadata(&candidate)
-                    .map(|m| m.file_type().is_symlink())
+                    .map(|m| crate::platform::is_link_or_junction(&m))
                     .unwrap_or(false);
                 let resolved_path =
                     fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
@@ -3070,10 +3114,9 @@ fn push_partitioned_root(
         return;
     }
 
-    let total_root_bytes = path_size_bounded(root);
-    let mut carved_bytes = 0u64;
     let mut has_protected_children = false;
     let mut child_entries = Vec::new();
+    let mut excluded_paths: Vec<PathBuf> = Vec::new();
 
     for rule in rules {
         let child_path = root.join(rule.rel);
@@ -3081,7 +3124,7 @@ fn push_partitioned_root(
             continue;
         };
         let sz = path_size_bounded(&child_path);
-        carved_bytes = carved_bytes.saturating_add(sz);
+        excluded_paths.push(child_path.clone());
         if matches!(
             rule.category,
             AgentDataCategory::RuntimePackages | AgentDataCategory::WorkspaceData
@@ -3104,7 +3147,7 @@ fn push_partitioned_root(
         });
     }
 
-    // Also auto-detect `*.bak.*` backup clutter directly inside root (e.g. `openclaw.json.bak.1`).
+    // Auto-detect `*.bak.*` backup clutter directly inside root (e.g. `openclaw.json.bak.1`).
     if let Ok(rd) = fs::read_dir(root) {
         for entry in rd.flatten() {
             let p = entry.path();
@@ -3119,7 +3162,7 @@ fn push_partitioned_root(
                 && meta.is_file()
             {
                 let sz = meta.len();
-                carved_bytes = carved_bytes.saturating_add(sz);
+                excluded_paths.push(p.clone());
                 child_entries.push(AgentDataPathInfo {
                     label_zh: format!("历史配置备份 ({name})"),
                     label_en: format!("Config Backup ({name})"),
@@ -3134,7 +3177,9 @@ fn push_partitioned_root(
         }
     }
 
-    let remaining_config_bytes = total_root_bytes.saturating_sub(carved_bytes);
+    // Single-pass scan of `root` skipping already-measured `excluded_paths` subtrees: avoids double
+    // directory recursion and prevents `saturating_sub` underflow to `0 B` on >100k-file IDE caches!
+    let remaining_config_bytes = path_size_bounded_excluding(root, &excluded_paths);
     out.push(AgentDataPathInfo {
         label_zh: root_label_zh.to_string(),
         label_en: root_label_en.to_string(),
@@ -3150,24 +3195,37 @@ fn push_partitioned_root(
 
 /// Symlink-safe bounded filesystem byte size calculator (never follows symlinks).
 pub fn path_size_bounded(root: &Path) -> u64 {
+    path_size_bounded_excluding(root, &[])
+}
+
+fn path_size_bounded_excluding(root: &Path, excluded: &[PathBuf]) -> u64 {
     let mut total = 0u64;
     let mut visited = 0usize;
-    accumulate_size(root, 0, &mut visited, &mut total);
+    accumulate_size(root, excluded, 0, &mut visited, &mut total);
     total
 }
 
-fn accumulate_size(path: &Path, depth: usize, visited: &mut usize, total: &mut u64) {
+fn accumulate_size(
+    path: &Path,
+    excluded: &[PathBuf],
+    depth: usize,
+    visited: &mut usize,
+    total: &mut u64,
+) {
     if *visited >= SIZE_SCAN_MAX_ENTRIES || depth > SIZE_SCAN_MAX_DEPTH {
+        return;
+    }
+    if depth > 0 && excluded.iter().any(|ex| ex == path) {
         return;
     }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
     *visited += 1;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
+    if crate::platform::is_link_or_junction(&meta) {
         return;
     }
+    let ft = meta.file_type();
     if ft.is_file() {
         *total = total.saturating_add(meta.len());
         return;
@@ -3179,7 +3237,7 @@ fn accumulate_size(path: &Path, depth: usize, visited: &mut usize, total: &mut u
             if *visited >= SIZE_SCAN_MAX_ENTRIES {
                 break;
             }
-            accumulate_size(&entry.path(), depth + 1, visited, total);
+            accumulate_size(&entry.path(), excluded, depth + 1, visited, total);
         }
     }
 }

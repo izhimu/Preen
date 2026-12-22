@@ -54,7 +54,7 @@
 ## M5：品牌图标、应用内自更新与三端打包流水线（Packaging & Release）
 
 - [x] 制作 Preen 专属紫晶等轴星芒矢量图标 `assets/logo.svg`、`512×512` `assets/icon.png`、Windows 多尺寸 `assets/icon.ico` 及 `build.rs` 资源嵌入。
-- [x] 实现零 `unsafe` 的 `src/update/` 应用内版本检查与 SHA-256 校验原子自更新（接入设置工作台第 4 分栏 `软件更新`、顶栏新版本胶囊提示与 `preen update` CLI）。
+- [x] 实现跨 Linux（`tar.gz`、`headless.tar.gz`、`AppImage`、`DEB`、`RPM`）、macOS（`DMG` `Preen.app` 与 `headless.tar.gz`）与 Windows（`portable.zip`、`headless.zip`、WiX `MSI`）的全平台 `src/update/` 应用内版本检查、SHA-256 校验与原子自更新重启握手（接入设置工作台第 4 分栏 `软件更新`、顶栏新版本胶囊提示与 `preen update` CLI）。
 - [x] 完善 `packaging/{linux,macos,windows}`（`.tar.gz`、`--headless`、`.deb`、`.rpm`、`.AppImage`、macOS `.dmg`、Windows WiX `.msi` / `Setup.exe` / 便携 `.zip`）与 `.github/workflows/{ci,release}.yml` `--locked` 自动化构建发布流水线。
 
 ## M6：16 大客户端生态、`~/.agents/skills` 标准库与 21 Agent 生命周期管理

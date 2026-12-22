@@ -31,7 +31,26 @@ const CLAUDE_DESKTOP_SCHEMA: JsonMcpSchema = JsonMcpSchema {
 
 impl ClaudeDesktopAdapter {
     fn app_dir(paths: &PreenPaths) -> PathBuf {
-        paths.roaming_config_dir().join("Claude")
+        let standard = paths.roaming_config_dir().join("Claude");
+        if standard.exists() {
+            return standard;
+        }
+        let packages_dir = paths.home_dir.join("AppData/Local/Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("Claude_"))
+                {
+                    let msix = entry.path().join("LocalCache/Roaming/Claude");
+                    if msix.exists() {
+                        return msix;
+                    }
+                }
+            }
+        }
+        standard
     }
 }
 

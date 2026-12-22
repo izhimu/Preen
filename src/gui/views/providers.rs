@@ -257,6 +257,7 @@ impl PreenAppView {
 
     pub(super) fn render_providers_view(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -322,7 +323,7 @@ impl PreenAppView {
             .count();
 
         let left_rail = div()
-            .w(ui_length(286.0))
+            .w(ui_length(layout.rail_width()))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -448,7 +449,7 @@ impl PreenAppView {
 
         let right_detail = match selected_pair {
             Some((id, pcfg)) => self
-                .render_provider_detail_pane(p, id, pcfg, now, cx)
+                .render_provider_detail_pane(layout, p, id, pcfg, now, cx)
                 .into_any_element(),
             None => div()
                 .size_full()
@@ -662,6 +663,7 @@ impl PreenAppView {
 
     fn render_provider_detail_pane(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         provider_id: &str,
         pcfg: &ProviderConfig,
@@ -1410,7 +1412,7 @@ impl PreenAppView {
                     div()
                         .w_full()
                         .grid()
-                        .grid_cols(2)
+                        .grid_cols(layout.matrix_columns() as u16)
                         .gap(ui_length(10.0))
                         .children(agent_tiles),
                 ),
@@ -1418,9 +1420,8 @@ impl PreenAppView {
 
         div()
             .w_full()
-            .max_w(ui_length(920.0))
-            .mx_auto()
-            .p(ui_length(22.0))
+            .py(ui_length(22.0))
+            .px(ui_length(layout.detail_padding()))
             .flex()
             .flex_col()
             .gap(ui_length(16.0))

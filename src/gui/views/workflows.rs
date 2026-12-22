@@ -29,10 +29,12 @@ use crate::{
     core::{
         model::AgentId,
         provider_quota::{RoutingRoleConfig, WorkflowBackendKind, resolve_role_route},
+        registry::with_locked_registry_and_ledger,
         workflow::{
-            WorkflowDefinition, WorkflowStageKind, compile_workflow_for_agent,
-            save_workflow_definition, scan_workflows_store, set_workflow_agent_enabled,
-            sync_global_routing_policy_skill,
+            FlowRunStatus, WorkflowDefinition, WorkflowStageKind, approve_current_stage_checked,
+            list_active_flow_runs, save_workflow_definition, scan_workflows_store,
+            set_workflow_agent_enabled, sync_global_routing_policy_skill,
+            workflow_target_format_label,
         },
     },
     gui::{
@@ -106,27 +108,25 @@ impl PreenAppView {
         else {
             return;
         };
-        let retention = self.config.settings.backup_retention;
-        let backend = self.config.routing.backend;
-        let reg_entry = self
-            .config
-            .workflows
-            .entry(workflow_id.to_string())
-            .or_default();
-
-        match set_workflow_agent_enabled(
-            &self.paths,
-            &def,
-            reg_entry,
-            &mut self.ledger.managed_workflows,
-            backend,
-            retention,
-            agent,
-            enabled,
-        ) {
-            Ok(written_opt) => {
-                let _ = self.ledger.save(&self.paths);
-                let _ = self.config.save(&self.paths);
+        let paths = self.paths.clone();
+        match with_locked_registry_and_ledger(&paths, |cfg, led| {
+            let retention = cfg.settings.backup_retention;
+            let backend = cfg.routing.backend;
+            let reg_entry = cfg.workflows.entry(workflow_id.to_string()).or_default();
+            set_workflow_agent_enabled(
+                &paths,
+                &def,
+                reg_entry,
+                &mut led.managed_workflows,
+                backend,
+                retention,
+                agent,
+                enabled,
+            )
+        }) {
+            Ok((written_opt, fresh_cfg, fresh_ledger)) => {
+                self.config = fresh_cfg;
+                self.ledger = fresh_ledger;
                 self.rebuild_local_caches();
                 let msg = match (enabled, written_opt, loc) {
                     (true, Some(p), UiLocale::ZhCn) => format!(
@@ -175,32 +175,37 @@ impl PreenAppView {
         else {
             return;
         };
-        let retention = self.config.settings.backup_retention;
-        let backend = self.config.routing.backend;
-        let reg_entry = self
-            .config
-            .workflows
-            .entry(workflow_id.to_string())
-            .or_default();
+        let paths = self.paths.clone();
         let mut ok_cnt = 0usize;
-        for agent in detected {
-            if set_workflow_agent_enabled(
-                &self.paths,
-                &def,
-                reg_entry,
-                &mut self.ledger.managed_workflows,
-                backend,
-                retention,
-                agent,
-                true,
-            )
-            .is_ok()
-            {
-                ok_cnt += 1;
-            }
+        if let Ok((cnt, fresh_cfg, fresh_ledger)) =
+            with_locked_registry_and_ledger(&paths, |cfg, led| {
+                let retention = cfg.settings.backup_retention;
+                let backend = cfg.routing.backend;
+                let reg_entry = cfg.workflows.entry(workflow_id.to_string()).or_default();
+                let mut count = 0usize;
+                for agent in detected {
+                    if set_workflow_agent_enabled(
+                        &paths,
+                        &def,
+                        reg_entry,
+                        &mut led.managed_workflows,
+                        backend,
+                        retention,
+                        agent,
+                        true,
+                    )
+                    .is_ok()
+                    {
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            })
+        {
+            ok_cnt = cnt;
+            self.config = fresh_cfg;
+            self.ledger = fresh_ledger;
         }
-        let _ = self.ledger.save(&self.paths);
-        let _ = self.config.save(&self.paths);
         self.rebuild_local_caches();
         let loc = self.ui_prefs.locale;
         self.show_toast_toned(
@@ -333,6 +338,7 @@ impl PreenAppView {
 
     pub(super) fn render_workflows_view(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -382,7 +388,7 @@ impl PreenAppView {
 
                 let detail = match selected_wf {
                     Some(wf) => self
-                        .render_workflow_pipeline_detail(p, wf, cx)
+                        .render_workflow_pipeline_detail(layout, p, wf, cx)
                         .into_any_element(),
                     None => self.render_workflows_empty_state(p, cx),
                 };
@@ -411,7 +417,7 @@ impl PreenAppView {
 
                 let detail = match selected_pair {
                     Some((rid, rcfg)) => self
-                        .render_role_routing_detail(p, rid, rcfg, cx)
+                        .render_role_routing_detail(layout, p, rid, rcfg, cx)
                         .into_any_element(),
                     None => self.render_workflows_empty_state(p, cx),
                 };
@@ -429,7 +435,7 @@ impl PreenAppView {
             .or_else(|| self.runtime.workflows_catalog.first().map(|w| w.id.clone()));
 
         let left_rail = div()
-            .w(ui_length(286.0))
+            .w(ui_length(layout.rail_width()))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -917,6 +923,7 @@ impl PreenAppView {
 
     fn render_workflow_pipeline_detail(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         wf: &WorkflowDefinition,
         cx: &mut Context<Self>,
@@ -1501,9 +1508,7 @@ impl PreenAppView {
                 continue;
             }
             let is_on = enabled_set.contains(&agent);
-            let format_hint = compile_workflow_for_agent(&self.paths, wf, agent, backend, true)
-                .map(|art| art.format_label)
-                .unwrap_or("SKILL.md");
+            let format_hint = workflow_target_format_label(agent, backend);
             let wf_id_toggle = wf.id.clone();
 
             client_tiles.push(
@@ -1613,26 +1618,165 @@ impl PreenAppView {
                     div()
                         .w_full()
                         .grid()
-                        .grid_cols(2)
+                        .grid_cols(layout.matrix_columns() as u16)
                         .gap(ui_length(10.0))
                         .children(client_tiles),
                 ),
         );
 
+        let extra_ws: Vec<std::path::PathBuf> = self.config.enabled_skill_source_paths(&self.paths);
+        let active_runs: Vec<_> = list_active_flow_runs(&self.paths, &extra_ws)
+            .into_iter()
+            .filter(|r| r.state.workflow_id == wf.id)
+            .collect();
+        let active_runs_card = (!active_runs.is_empty()).then(|| {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for run in active_runs {
+                let is_awaiting = run.state.status == FlowRunStatus::AwaitingApproval;
+                let ws_clone = run.workspace_dir.clone();
+                let slug_clone = run.state.slug.clone();
+                let wf_clone = wf.clone();
+                let stage_label = run
+                    .state
+                    .current_stage_id
+                    .clone()
+                    .unwrap_or_else(|| format!("#{}", run.state.current_stage_index + 1));
+                let status_badge = match run.state.status {
+                    FlowRunStatus::AwaitingApproval => {
+                        loc.tr("等待人工批准", "Awaiting Approval")
+                    }
+                    FlowRunStatus::BlockedGate => loc.tr("门禁阻断", "Blocked Gate"),
+                    FlowRunStatus::Running => loc.tr("执行中", "Running"),
+                    FlowRunStatus::Completed => loc.tr("已完成", "Completed"),
+                };
+                rows.push(
+                    div()
+                        .w_full()
+                        .p(ui_length(12.0))
+                        .rounded(ui_length(9.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(if is_awaiting {
+                            p.accent.alpha(0.6).to_hsla()
+                        } else {
+                            p.border_subtle.to_hsla()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(ui_length(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(ui_length(3.0))
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(ui_length(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text.to_hsla())
+                                        .child(format!(
+                                            "{} · stage: {} [{}]",
+                                            run.state.slug, stage_label, status_badge
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ui_length(12.0))
+                                        .text_color(p.muted.to_hsla())
+                                        .child(format!(
+                                            "{} — {}",
+                                            self.paths.shorten_home(&run.workspace_dir),
+                                            ellipsize_single_line(&run.state.task, 72)
+                                        )),
+                                ),
+                        )
+                        .when(is_awaiting, |d| {
+                            d.child(button(
+                                SharedString::from(format!("approve-flow-{}", run.state.slug)),
+                                p,
+                                loc.tr("批准当前阶段", "Approve Stage"),
+                                ButtonVariant::Primary,
+                                ButtonSize::Small,
+                                Some(IconName::Check),
+                                false,
+                                false,
+                                None,
+                                cx.listener(move |this, _, _, cx| {
+                                    let loc = this.ui_prefs.locale;
+                                    match approve_current_stage_checked(
+                                        &ws_clone,
+                                        &wf_clone,
+                                        &slug_clone,
+                                    ) {
+                                        Ok(_) => {
+                                            let msg = match loc {
+                                                UiLocale::ZhCn => format!(
+                                                    "已批准工作流实例 `{slug_clone}`，现在可在终端或会话中执行 `preen flow next {slug_clone}` 继续推进"
+                                                ),
+                                                UiLocale::EnUs => format!(
+                                                    "Approved workflow run `{slug_clone}`; run `preen flow next {slug_clone}` to advance"
+                                                ),
+                                            };
+                                            this.show_toast_toned(msg, ToastTone::Success, cx);
+                                            cx.notify();
+                                        }
+                                        Err(err) => {
+                                            this.show_toast_toned(
+                                                err.to_string(),
+                                                ToastTone::Error,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }),
+                            ))
+                        })
+                        .into_any_element(),
+                );
+            }
+            surface_card(
+                p,
+                14.0,
+                p.accent.alpha(0.45),
+                div()
+                    .w_full()
+                    .p(ui_length(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(ui_length(10.0))
+                    .child(
+                        div()
+                            .text_size(ui_length(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text.to_hsla())
+                            .child(loc.tr(
+                                "活跃运行实例与人工审批门禁",
+                                "Active Workflow Runs & Human Approval Gate",
+                            )),
+                    )
+                    .children(rows),
+            )
+        });
+
         div()
             .w_full()
-            .max_w(ui_length(920.0))
-            .mx_auto()
-            .p(ui_length(22.0))
+            .py(ui_length(22.0))
+            .px(ui_length(layout.detail_padding()))
             .flex()
             .flex_col()
             .gap(ui_length(16.0))
+            .when_some(active_runs_card, |d, card| d.child(card))
             .child(pipeline_card)
             .child(compiler_card)
     }
 
     fn render_role_routing_detail(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         role_id: &str,
         rcfg: &RoutingRoleConfig,
@@ -1736,6 +1880,33 @@ impl PreenAppView {
                                             &this.config.routing,
                                         ) {
                                             Ok(path) => {
+                                                let paths = this.paths.clone();
+                                                if let Ok((_, fresh_cfg, fresh_led)) =
+                                                    with_locked_registry_and_ledger(
+                                                        &paths,
+                                                        |cfg, _| {
+                                                            cfg.skills
+                                                                .entry("preen-routing-policy".into())
+                                                                .or_insert_with(|| {
+                                                                    crate::core::model::SkillEntry {
+                                                                        source: crate::core::model::SkillSource::Local {
+                                                                            path: "skills/preen-routing-policy".into(),
+                                                                        },
+                                                                        agents: std::collections::BTreeSet::new(),
+                                                                        universal: true,
+                                                                        tags: vec!["preen".into(), "routing".into()],
+                                                                        description: Some(
+                                                                            "Deterministic multi-agent & model routing rules managed by Preen.".into(),
+                                                                        ),
+                                                                    }
+                                                                });
+                                                            Ok(())
+                                                        },
+                                                    )
+                                                {
+                                                    this.config = fresh_cfg;
+                                                    this.ledger = fresh_led;
+                                                }
                                                 this.rebuild_local_caches();
                                                 let loc = this.ui_prefs.locale;
                                                 this.show_toast_toned(
@@ -2058,9 +2229,8 @@ impl PreenAppView {
 
         div()
             .w_full()
-            .max_w(ui_length(920.0))
-            .mx_auto()
-            .p(ui_length(22.0))
+            .py(ui_length(22.0))
+            .px(ui_length(layout.detail_padding()))
             .flex()
             .flex_col()
             .gap(ui_length(16.0))

@@ -34,9 +34,60 @@ pub fn probe_mcp_server(
     entry: &McpServerEntry,
     timeout: Duration,
 ) -> McpProbeReport {
+    probe_mcp_server_with_paths(None, server_id, entry, timeout)
+}
+
+/// Probes multiple MCP servers concurrently using a bounded worker pool (up to 6 threads),
+/// cutting multi-server `preen doctor` and GUI Probe-All latency from `N * timeout` to `~timeout`.
+pub fn probe_mcp_servers_concurrent(
+    paths: &crate::platform::PreenPaths,
+    targets: &[(String, McpServerEntry)],
+    timeout: Duration,
+) -> Vec<McpProbeReport> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    if targets.len() == 1 {
+        let (id, entry) = &targets[0];
+        return vec![probe_mcp_server_with_paths(Some(paths), id, entry, timeout)];
+    }
+    let worker_count = targets.len().min(6);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(usize, McpProbeReport)>> =
+        std::sync::Mutex::new(Vec::with_capacity(targets.len()));
+
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= targets.len() {
+                        break;
+                    }
+                    let (id, entry) = &targets[idx];
+                    let rep = probe_mcp_server_with_paths(Some(paths), id, entry, timeout);
+                    if let Ok(mut guard) = results.lock() {
+                        guard.push((idx, rep));
+                    }
+                }
+            });
+        }
+    });
+
+    let mut collected = results.into_inner().unwrap_or_default();
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, rep)| rep).collect()
+}
+
+pub fn probe_mcp_server_with_paths(
+    paths: Option<&crate::platform::PreenPaths>,
+    server_id: &str,
+    entry: &McpServerEntry,
+    timeout: Duration,
+) -> McpProbeReport {
     let started = Instant::now();
     let outcome = match entry.transport {
-        McpTransport::Stdio => probe_stdio(entry, timeout),
+        McpTransport::Stdio => probe_stdio(paths, entry, timeout),
         McpTransport::Http => probe_http_with_fallback(entry, timeout, false),
         McpTransport::Sse => probe_http_with_fallback(entry, timeout, true),
     };
@@ -72,6 +123,7 @@ pub fn probe_mcp_server(
 }
 
 fn probe_stdio(
+    paths: Option<&crate::platform::PreenPaths>,
     entry: &McpServerEntry,
     timeout: Duration,
 ) -> Result<(Option<String>, Option<String>, Vec<ProbedToolInfo>)> {
@@ -85,6 +137,23 @@ fn probe_stdio(
 
     let mut cmd = Command::new(&expanded_cmd);
     crate::platform::configure_hidden_process(&mut cmd);
+    crate::platform::configure_isolated_process_group(&mut cmd);
+    if let Some(p) = paths
+        && !p.is_sandboxed()
+    {
+        cmd.env(
+            "PATH",
+            crate::core::agent_manager::build_augmented_path_env(p, None),
+        );
+    } else if paths.is_none()
+        && let Ok(resolved) = crate::platform::PreenPaths::resolve()
+        && !resolved.is_sandboxed()
+    {
+        cmd.env(
+            "PATH",
+            crate::core::agent_manager::build_augmented_path_env(&resolved, None),
+        );
+    }
     for arg in &entry.args {
         cmd.arg(expand_env_placeholders(arg));
     }
@@ -93,7 +162,7 @@ fn probe_stdio(
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -101,9 +170,25 @@ fn probe_stdio(
 
     let mut stdin = child.stdin.take().context("无法获取子进程 stdin")?;
     let stdout = child.stdout.take().context("无法获取子进程 stdout")?;
+    let stderr = child.stderr.take();
+
+    let stderr_handle = thread::Builder::new()
+        .name("preen-mcp-stdio-err".into())
+        .spawn(move || -> String {
+            use std::io::Read as _;
+            let mut buf = [0u8; 4096];
+            if let Some(mut err_pipe) = stderr
+                && let Ok(n) = err_pipe.read(&mut buf)
+                && n > 0
+            {
+                return String::from_utf8_lossy(&buf[..n]).trim().to_string();
+            }
+            String::new()
+        })
+        .ok();
 
     let (tx, rx) = mpsc::channel::<Value>();
-    thread::Builder::new()
+    let stdout_handle = thread::Builder::new()
         .name("preen-mcp-stdio-probe".into())
         .spawn(move || {
             let reader = BufReader::new(stdout);
@@ -144,9 +229,21 @@ fn probe_stdio(
     })();
 
     drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    drop(rx);
+    crate::platform::kill_process_tree_safe(&mut child);
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    let stderr_snippet = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    match result {
+        Ok(ok) => Ok(ok),
+        Err(err) if !stderr_snippet.is_empty() => {
+            Err(err.context(format!("stderr: {stderr_snippet}")))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn build_custom_headers(entry: &McpServerEntry) -> HeaderMap {
@@ -229,9 +326,20 @@ fn probe_streamable_http(
         .build()
         .context("初始化 HTTP 探测客户端失败")?;
 
+    let deadline = Instant::now() + timeout;
+
+    let step_timeout = |dl: Instant| -> Result<Duration> {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem < Duration::from_millis(50) {
+            bail!("HTTP MCP 握手总耗时超过设定超时");
+        }
+        Ok(rem)
+    };
+
     let init_req = build_initialize_request(MCP_PROTOCOL_VERSION);
     let init_http = client
         .post(url)
+        .timeout(step_timeout(deadline)?)
         .json(&init_req)
         .send()
         .with_context(|| format!("连接 HTTP MCP 端点失败：{url}"))?;
@@ -250,16 +358,21 @@ fn probe_streamable_http(
     let init_resp = parse_json_or_sse(&body_text).context("解析 HTTP initialize 响应失败")?;
     let (protocol_version, server_name) = parse_initialize_result(&init_resp)?;
 
-    // Send notifications/initialized (best-effort) + tools/list
+    // Send notifications/initialized (best-effort) + tools/list within shared deadline
     let notif = build_initialized_notification();
-    let mut notif_builder = client.post(url).json(&notif);
-    if let Some(ref sid) = session_id {
-        notif_builder = notif_builder.header("Mcp-Session-Id", sid);
+    if let Ok(rem) = step_timeout(deadline) {
+        let mut notif_builder = client.post(url).timeout(rem).json(&notif);
+        if let Some(ref sid) = session_id {
+            notif_builder = notif_builder.header("Mcp-Session-Id", sid);
+        }
+        let _ = notif_builder.send();
     }
-    let _ = notif_builder.send();
 
     let tools_req = build_tools_list_request();
-    let mut tools_builder = client.post(url).json(&tools_req);
+    let mut tools_builder = client
+        .post(url)
+        .timeout(step_timeout(deadline)?)
+        .json(&tools_req);
     if let Some(ref sid) = session_id {
         tools_builder = tools_builder.header("Mcp-Session-Id", sid);
     }
@@ -630,7 +743,9 @@ pub fn extract_tools_from_response(resp: &Value) -> Result<Vec<ProbedToolInfo>> 
             .trim()
             .to_owned();
         let serialized_len = serde_json::to_string(item).map(|s| s.len()).unwrap_or(64);
-        let estimated_tokens = serialized_len.div_ceil(4) + 10;
+        // JSON Schema punctuation (`{"type":"string","properties":{...}}`) averages ~2.8 bytes per
+        // BPE token (`o200k_base` / `cl100k_base`) plus ~14 tool-definition framing tokens.
+        let estimated_tokens = (serialized_len * 10).div_ceil(28) + 14;
         out.push(ProbedToolInfo {
             name,
             description,

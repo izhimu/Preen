@@ -1,0 +1,47 @@
+# Preen AI 供应商额度池、429 冷却避让与确定性角色路由
+
+零硬编码预设，通过结构化命令配置供应商订阅池、模型权重与语义路由角色（如 `fast`、`design`、`code`、`review`）。
+
+## 1. 供应商与关联模型管理（`preen provider`）
+
+```sh
+preen provider list --json
+preen provider add <provider-id> --name "<Name>" --window <rolling|monthly|payg> --hours 5 --agents codex,omp,opencode [--probe-cmd "<cmd>"] --json
+preen provider add-model <model-id> --provider <provider-id> --roles fast,code --priority 90 --agents codex --json
+preen provider remove-model <model-id> --json
+preen provider remove <provider-id> --json
+```
+
+## 2. 实时额度上报与 429 冷却避让（`preen quota`）
+
+```sh
+# 查询所有供应商余量、重置倒计时与冷却解锁时间
+preen quota status --json
+
+# 单条上报或通过 stdin 批量导入 JSON 额度快照
+preen quota report <provider-id> --remaining 75% --resets-in 4h --json
+echo '{"openai-pro":{"remaining_pct":80,"level":"healthy"}}' | preen quota import --stdin --json
+
+# 遇到 429 限流或配额耗尽时标记单模型或整供应商冷却（自动触发角色路由降级切换）
+preen quota cooldown --model <model-id> --for 30m --reason "429 rate limit" --json
+preen quota cooldown --provider <provider-id> --for 1h --reason "quota exhausted" --json
+preen quota clear <model-or-provider-id> --json
+
+# 触发配置了本地 probe_command 的供应商探针刷新（任一探针失败返回非零退出码）
+preen quota refresh [<provider-id>] --json
+```
+
+## 3. 语义角色梯队与实时最优候选裁决（`preen route`）
+
+选路引擎统一按有效综合得分（模型 `priority` + 供应商余量加权 + 临近重置窗口高余量消耗加成 `+12`）裁决，自动剔除未安装客户端与处于冷却/耗尽状态的候选：
+
+```sh
+preen route list --json
+preen route set-role <role-id> --description "<职责说明>" --intents keyword1,keyword2 --json
+preen route remove-role <role-id> --json
+preen route add-candidate <role-id> --agent codex [--model <model-id>] [--provider <provider-id>] --json
+preen route remove-candidate <role-id> --index <1-based> --json
+preen route pick --role <role-id> --json
+preen route backend <direct-cli|host-native|custom-bridge> [--template "<cmd>"] --json
+preen route sync-skill --json
+```

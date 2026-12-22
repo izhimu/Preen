@@ -35,8 +35,19 @@ const OMP_SCHEMA: JsonMcpSchema = JsonMcpSchema {
 
 impl OmpAdapter {
     pub fn agent_dir(paths: &PreenPaths) -> PathBuf {
-        if let Some(custom) = paths.env_override("PI_CODING_AGENT_DIR") {
+        if let Some(custom) = paths.env_override("OMP_CODING_AGENT_DIR") {
             return PathBuf::from(custom);
+        }
+        if let Some(custom) = paths.env_override("PI_CODING_AGENT_DIR") {
+            let p = PathBuf::from(custom);
+            let is_omp_shaped = p.components().any(|c| c.as_os_str() == ".omp")
+                || p.join("config.yml").exists()
+                || p.join("models.yml").exists();
+            let is_pi_shaped =
+                p.components().any(|c| c.as_os_str() == ".pi") || p.join("settings.json").exists();
+            if is_omp_shaped || !is_pi_shaped {
+                return p;
+            }
         }
         let omp_root = paths.home_dir.join(".omp");
         if let Some(profile) = paths.env_override("OMP_PROFILE")

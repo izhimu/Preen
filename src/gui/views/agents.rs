@@ -336,7 +336,12 @@ impl PreenAppView {
         .detach();
     }
 
-    pub(super) fn render_agents_view(&self, p: &ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn render_agents_view(
+        &self,
+        layout: crate::gui::shell::Viewport,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let loc = self.ui_prefs.locale;
         let filter = self.runtime.agent_inventory_filter;
         let filtered = self.filtered_agent_inventory(cx);
@@ -395,7 +400,7 @@ impl PreenAppView {
         };
 
         let left_rail = div()
-            .w(ui_length(285.0))
+            .w(ui_length(layout.rail_width()))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -545,7 +550,8 @@ impl PreenAppView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .p(ui_length(24.0))
+            .py(ui_length(24.0))
+            .px(ui_length(layout.detail_padding()))
             .child(match active_item {
                 Some(item) => self.render_agent_detail_pane(p, item, cx).into_any_element(),
                 None => div()
@@ -1590,7 +1596,6 @@ impl PreenAppView {
         div()
             .w_full()
             .min_w_0()
-            .max_w(ui_length(900.0))
             .flex()
             .flex_col()
             .gap(ui_length(16.0))

@@ -151,7 +151,7 @@ pub fn scan_flat_skills_dir(dir: &Path) -> Vec<DiscoveredAgentSkill> {
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let is_symlink = sym_meta.file_type().is_symlink();
+        let is_symlink = crate::platform::is_link_or_junction(&sym_meta);
         let symlink_target = if is_symlink {
             fs::read_link(&path).ok()
         } else {

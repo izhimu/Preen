@@ -36,6 +36,15 @@ const PI_SCHEMA: JsonMcpSchema = JsonMcpSchema {
 
 impl PiAdapter {
     pub fn agent_dir(paths: &PreenPaths) -> PathBuf {
+        if let Some(custom) = paths.env_override("PI_CODING_AGENT_DIR") {
+            let p = PathBuf::from(custom);
+            let is_omp_only = p.components().any(|c| c.as_os_str() == ".omp")
+                || ((p.join("config.yml").exists() || p.join("models.yml").exists())
+                    && !p.join("settings.json").exists());
+            if !is_omp_only {
+                return p;
+            }
+        }
         paths.home_dir.join(".pi").join("agent")
     }
 }

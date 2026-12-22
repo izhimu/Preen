@@ -23,7 +23,7 @@ use crate::{
         },
         workflow::{ManagedWorkflowRecord, WorkflowRegistryEntry},
     },
-    platform::{PreenPaths, acquire_exclusive_file_lock, atomic_write_str},
+    platform::{PreenPaths, acquire_exclusive_file_lock, atomic_write_secret_str},
 };
 
 /// Acquires an exclusive cross-process registry lock (`.preen-registry.lock`), reloads the
@@ -33,7 +33,6 @@ pub fn with_locked_registry_and_ledger<T>(
     paths: &PreenPaths,
     mutate_fn: impl FnOnce(&mut PreenConfig, &mut OwnershipLedger) -> Result<T>,
 ) -> Result<(T, PreenConfig, OwnershipLedger)> {
-    paths.ensure_base_dirs()?;
     let _guard = acquire_exclusive_file_lock(&paths.registry_lock_path())?;
     let mut cfg = PreenConfig::load_or_default(paths)?;
     let mut ledger = OwnershipLedger::load_or_default(paths)?;
@@ -127,15 +126,13 @@ impl PreenConfig {
     }
 
     pub fn save(&self, paths: &PreenPaths) -> Result<()> {
-        paths.ensure_base_dirs()?;
         let _guard = acquire_exclusive_file_lock(&paths.registry_lock_path())?;
         self.save_unlocked(paths)
     }
 
     pub(crate) fn save_unlocked(&self, paths: &PreenPaths) -> Result<()> {
-        paths.ensure_base_dirs()?;
         let serialized = toml::to_string_pretty(self).context("序列化 preen.toml 失败")?;
-        atomic_write_str(&paths.preen_toml_path(), &serialized)
+        atomic_write_secret_str(&paths.preen_toml_path(), &serialized)
     }
 
     /// Registers a custom external Skill directory or project workspace in `skill_sources`.
@@ -231,13 +228,11 @@ impl OwnershipLedger {
     }
 
     pub fn save(&self, paths: &PreenPaths) -> Result<()> {
-        paths.ensure_base_dirs()?;
         let _guard = acquire_exclusive_file_lock(&paths.registry_lock_path())?;
         self.save_unlocked(paths)
     }
 
     pub(crate) fn save_unlocked(&self, paths: &PreenPaths) -> Result<()> {
-        paths.ensure_base_dirs()?;
         let mut copy = self.clone();
         copy.normalize_v1_v2();
         if !copy.skill_mounts.is_empty() && copy.version < 2 {
@@ -245,7 +240,7 @@ impl OwnershipLedger {
         }
         let mut json = serde_json::to_string_pretty(&copy).context("序列化 state.json 失败")?;
         json.push('\n');
-        atomic_write_str(&paths.state_json_path(), &json)
+        atomic_write_secret_str(&paths.state_json_path(), &json)
     }
 
     /// Keeps v1 `managed_skills` synchronized with any Agent targets recorded in v2 `skill_mounts`.

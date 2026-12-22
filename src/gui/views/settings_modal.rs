@@ -1,4 +1,4 @@
-//! Unified `920x640px` Master-Detail Settings Workbench Modal (`settings_workbench_modal`)
+//! Responsive Master-Detail Settings Workbench Modal (`settings_workbench_modal`)
 //! organized into 4 ergonomic categories:
 //! 1. `Appearance`: Amethyst & IDE theme matrix, bilingual ZH/EN, Zoom, Blur, Motion,
 //!    Window & System Tray preferences (`CloseAction`, `start_minimized_to_tray`, live tray badge),
@@ -17,8 +17,7 @@ use perch_ui::{
         ButtonSize, ButtonVariant, SettingsWorkbenchFooter, ToggleBadgeTone, button,
         button_with_spinner, key_hint, radio_option_card, segmented_pill_group,
         segmented_pill_item_sized, settings_kv_row, settings_nav_item, settings_page_header,
-        settings_section_card, settings_workbench_modal, status_dot, theme_swatch_card,
-        toggle_option_card,
+        settings_section_card, status_dot, theme_swatch_card, toggle_option_card,
     },
     motion::{
         DURATION_FAST, animated_collapse, animated_enter, ease_out_cubic, env_reduce_motion,
@@ -45,6 +44,7 @@ use crate::{
 impl PreenAppView {
     pub(super) fn render_settings_workbench(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         progress: f32,
         interactive: bool,
@@ -143,7 +143,7 @@ impl PreenAppView {
         };
 
         let raw_pane = match cat {
-            SettingsCategory::Appearance => self.render_settings_appearance_pane(p, cx),
+            SettingsCategory::Appearance => self.render_settings_appearance_pane(layout, p, cx),
             SettingsCategory::SkillSourcesAndMount => self.render_settings_mount_pane(p, cx),
             SettingsCategory::AgentPaths => self.render_settings_agent_paths_pane(p, cx),
             SettingsCategory::Updates => self.render_settings_updates_pane(p, cx),
@@ -164,7 +164,8 @@ impl PreenAppView {
             },
         );
 
-        settings_workbench_modal(
+        let (width, height) = layout.settings_size();
+        super::workbench::settings_workbench_modal_sized(
             p,
             "preen-settings-workbench",
             loc.tr("软件设置", "Settings"),
@@ -180,7 +181,7 @@ impl PreenAppView {
             None,
             progress,
             interactive,
-            scrim_corners,
+            scrim_corners,width,height,
             cx.listener(|this, _, window, cx| {
                 this.close_modal(window, cx);
             }),
@@ -190,6 +191,7 @@ impl PreenAppView {
 
     fn render_settings_appearance_pane(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -277,7 +279,8 @@ impl PreenAppView {
             .collect();
 
         let mut theme_grid = div().w_full().flex().flex_col().gap(ui_length(10.0));
-        for pair in filtered.chunks(2) {
+        let cols = layout.theme_columns();
+        for pair in filtered.chunks(cols) {
             let mut row = div().w_full().flex().gap(ui_length(10.0));
             for &cand in pair {
                 let swatch_p = cand.palette();
@@ -296,7 +299,7 @@ impl PreenAppView {
                     }),
                 ));
             }
-            if pair.len() == 1 {
+            for _ in 0..crate::gui::shell::empty_slots(cols, pair.len()) {
                 row = row.child(div().flex_1().min_w_0());
             }
             theme_grid = theme_grid.child(row);

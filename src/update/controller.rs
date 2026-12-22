@@ -2,6 +2,13 @@ use super::*;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+type PlatformInstallation = linux::Installation;
+#[cfg(target_os = "macos")]
+type PlatformInstallation = macos::Installation;
+#[cfg(windows)]
+type PlatformInstallation = windows::Installation;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdatePhase {
@@ -31,26 +38,26 @@ struct State {
     snapshot: UpdateSnapshot,
     release: Option<Release>,
     cancel: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     restarting: bool,
 }
 
 #[derive(Clone)]
 pub struct Updater {
     state: Arc<Mutex<State>>,
-    #[cfg(target_os = "linux")]
-    installation: Option<Arc<linux::Installation>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    installation: Option<Arc<PlatformInstallation>>,
 }
 
 impl Default for Updater {
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        let (installation, supported, hint) = match linux::Installation::detect() {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let (installation, supported, hint) = match PlatformInstallation::detect() {
             Ok(value) => (Some(Arc::new(value)), true, None),
-            Err(_) if option_env!("PREEN_RELEASE_BUILD").is_none() => (None, false, None),
-            Err(error) => (None, false, Some(format!("{error:#}"))),
+            Err(DetectError::SourceBuild) => (None, false, None),
+            Err(DetectError::Invalid(error)) => (None, false, Some(format!("{error:#}"))),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let (supported, hint) = (false, None);
         Self {
             state: Arc::new(Mutex::new(State {
@@ -66,10 +73,10 @@ impl Default for Updater {
                 },
                 release: None,
                 cancel: false,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 restarting: false,
             })),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             installation,
         }
     }
@@ -94,12 +101,30 @@ impl Updater {
         self.state.lock().unwrap().snapshot.clone()
     }
 
+    fn effective_raw_build(&self) -> Option<&'static str> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(ref inst) = self.installation {
+            return inst.default_build_tag();
+        }
+        effective_host_build_tag()
+    }
+
     pub fn check(&self) -> Result<()> {
-        self.check_internal(false, super::check)
+        let raw_build = self.effective_raw_build();
+        self.check_with(|| super::check_for_build(raw_build))
     }
 
     pub fn check_auto(&self) -> Result<()> {
-        self.check_internal(true, super::check)
+        let raw_build = self.effective_raw_build();
+        self.check_auto_with(|| super::check_for_build(raw_build))
+    }
+
+    pub(super) fn check_with(&self, fetch: impl FnOnce() -> Result<Check>) -> Result<()> {
+        self.check_internal(false, fetch)
+    }
+
+    pub(super) fn check_auto_with(&self, fetch: impl FnOnce() -> Result<Check>) -> Result<()> {
+        self.check_internal(true, fetch)
     }
 
     fn check_internal(
@@ -152,7 +177,9 @@ impl Updater {
                         state.release = prev_release;
                     } else {
                         state.snapshot.phase = UpdatePhase::Idle;
-                        state.snapshot.message = None;
+                        state.snapshot.message = (!state.snapshot.supported)
+                            .then_some(prev_snapshot.message)
+                            .flatten();
                         state.snapshot.retryable = false;
                     }
                 } else {
@@ -165,9 +192,9 @@ impl Updater {
     }
 
     pub fn install(&self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         bail!("请通过 GitHub Releases 下载新版本安装包完成升级");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let installation = self
                 .installation
@@ -205,6 +232,17 @@ impl Updater {
         }
     }
 
+    /// Finalizes staged CLI installers (such as launching the detached post-exit `msiexec.exe`
+    /// upgrade helper on Windows MSI installations during `preen update`). Returns `true` when
+    /// an asynchronous post-exit OS installer was scheduled.
+    pub fn apply_cli_post_install(&self) -> Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(ref inst) = self.installation {
+            return inst.apply_cli_post_install();
+        }
+        Ok(false)
+    }
+
     pub fn cancel(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.snapshot.phase != UpdatePhase::Downloading || state.cancel {
@@ -215,7 +253,6 @@ impl Updater {
         true
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn progress(&self, phase: UpdatePhase, bytes: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         ensure!(!state.cancel, "下载已取消");
@@ -225,9 +262,9 @@ impl Updater {
     }
 
     pub fn restart(&self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         bail!("请完成手动升级后重新启动 Preen");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             let installation = self.installation.as_ref().context("缺少已安装程序路径")?;
             let version = {

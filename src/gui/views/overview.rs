@@ -28,6 +28,7 @@ use crate::{
 impl PreenAppView {
     pub(super) fn render_overview_view(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         glow_time: Option<f32>,
         _pulse: Option<f32>,
@@ -170,8 +171,8 @@ impl PreenAppView {
             .cloned()
             .collect();
 
-        let detected_grid = self.render_agent_card_grid(p, &detected_summaries, cx);
-        let undetected_grid = self.render_agent_card_grid(p, &undetected_summaries, cx);
+        let detected_grid = self.render_agent_card_grid(layout, p, &detected_summaries, cx);
+        let undetected_grid = self.render_agent_card_grid(layout, p, &undetected_summaries, cx);
         let show_undetected = self.runtime.show_undetected_agents;
         let undetected_cnt = undetected_summaries.len();
 
@@ -184,9 +185,8 @@ impl PreenAppView {
 
         let inner_content = div()
             .w_full()
-            .max_w(ui_length(1040.0))
-            .mx_auto()
-            .p(ui_length(24.0))
+            .py(ui_length(24.0))
+            .px(ui_length(layout.canvas_padding()))
             .flex()
             .flex_col()
             .gap(ui_length(20.0))
@@ -435,12 +435,14 @@ impl PreenAppView {
 
     fn render_agent_card_grid(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         summaries: &[AgentScanSummary],
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut grid = div().w_full().flex().flex_col().gap(ui_length(14.0));
-        for pair in summaries.chunks(2) {
+        let cols = layout.overview_columns(summaries.len());
+        for pair in summaries.chunks(cols) {
             let mut row = div().w_full().flex().gap(ui_length(14.0));
             for summary in pair {
                 row = row.child(
@@ -450,7 +452,7 @@ impl PreenAppView {
                         .child(self.render_host_agent_card(p, summary, cx)),
                 );
             }
-            if pair.len() == 1 {
+            for _ in 0..crate::gui::shell::empty_slots(cols, pair.len()) {
                 row = row.child(div().flex_1().min_w_0());
             }
             grid = grid.child(row);

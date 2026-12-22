@@ -32,7 +32,18 @@ const VSCODE_MCP_SCHEMA: JsonMcpSchema = JsonMcpSchema {
 
 impl VsCodeCopilotAdapter {
     fn user_dir(paths: &PreenPaths) -> PathBuf {
-        paths.roaming_config_dir().join("Code").join("User")
+        let stable = paths.roaming_config_dir().join("Code").join("User");
+        if stable.exists() {
+            return stable;
+        }
+        let insiders = paths
+            .roaming_config_dir()
+            .join("Code - Insiders")
+            .join("User");
+        if insiders.exists() {
+            return insiders;
+        }
+        stable
     }
 }
 
@@ -43,6 +54,21 @@ impl AgentAdapter for VsCodeCopilotAdapter {
 
     fn config_path(&self, paths: &PreenPaths) -> PathBuf {
         Self::user_dir(paths).join("mcp.json")
+    }
+
+    fn all_config_paths(&self, paths: &PreenPaths) -> Vec<PathBuf> {
+        vec![
+            paths
+                .roaming_config_dir()
+                .join("Code")
+                .join("User")
+                .join("mcp.json"),
+            paths
+                .roaming_config_dir()
+                .join("Code - Insiders")
+                .join("User")
+                .join("mcp.json"),
+        ]
     }
 
     fn skills_dir(&self, paths: &PreenPaths) -> Option<PathBuf> {

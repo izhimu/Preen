@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -16,8 +17,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     core::model::{SkillEntry, SkillInspection, SkillSource, SkillSourceDirConfig},
     platform::{
-        PreenPaths, atomic_write_str, copy_dir_recursive, expand_tilde, is_link_or_junction,
-        remove_entry_no_follow, symlink_points_to, validate_safe_slug,
+        PreenPaths, atomic_write_str, copy_dir_recursive, copy_dir_recursive_bounded, expand_tilde,
+        is_link_or_junction, remove_entry_no_follow, symlink_points_to, validate_safe_slug,
     },
 };
 
@@ -779,15 +780,28 @@ pub fn compute_skill_content_hash(dir: &Path) -> Result<String> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 8192];
     for (rel, path) in files {
-        let bytes = fs::read(&path)
-            .with_context(|| format!("计算技能哈希时读取文件失败：{}", path.display()))?;
+        let mut file = fs::File::open(&path)
+            .with_context(|| format!("计算技能哈希时打开文件失败：{}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("读取文件大小失败：{}", path.display()))?
+            .len();
         hasher.update(b"F\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(file_len.to_le_bytes());
         hasher.update(b"\0");
-        hasher.update(&bytes);
+        loop {
+            let n = file
+                .read(&mut chunk)
+                .with_context(|| format!("计算技能哈希时读取文件失败：{}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
         hasher.update(b"\n");
     }
     Ok(encode_hex_lower(&hasher.finalize()))
@@ -857,7 +871,6 @@ pub fn import_local_skill_dir(
     explicit_id: Option<&str>,
     extra_tags: Vec<String>,
 ) -> Result<(String, SkillEntry)> {
-    paths.ensure_base_dirs()?;
     let parsed = validate_skill_dir(source_dir)?;
 
     let derived_id = explicit_id
@@ -881,7 +894,12 @@ pub fn import_local_skill_dir(
         .context("无法从目录名称或 SKILL.md 推导合法的技能 ID，请显式指定 ID")?;
 
     validate_safe_slug(&derived_id)?;
-    paths.ensure_base_dirs()?;
+    fs::create_dir_all(paths.skills_store_dir()).with_context(|| {
+        format!(
+            "创建技能仓库目录失败：{}",
+            paths.skills_store_dir().display()
+        )
+    })?;
     let dest_dir = paths.skills_store_dir().join(&derived_id);
 
     let dest_is_link = fs::symlink_metadata(&dest_dir).is_ok_and(|m| is_link_or_junction(&m));
@@ -943,7 +961,12 @@ pub fn create_new_skill(
     instructions_body: &str,
     tags: Vec<String>,
 ) -> Result<(String, SkillEntry)> {
-    paths.ensure_base_dirs()?;
+    fs::create_dir_all(paths.skills_store_dir()).with_context(|| {
+        format!(
+            "创建技能仓库目录失败：{}",
+            paths.skills_store_dir().display()
+        )
+    })?;
     let clean_id = validate_safe_slug(id)?.to_string();
     let dest_dir = paths.skills_store_dir().join(&clean_id);
     if dest_dir.exists() {
@@ -998,22 +1021,47 @@ pub fn create_new_skill(
 /// Canonical identifier for the official built-in Preen CLI management Skill (`~/.agents/skills/preen`).
 pub const BUILTIN_PREEN_SKILL_ID: &str = "preen";
 
-/// Embedded authoritative `SKILL.md` for the official Preen Skill (`skills/preen/SKILL.md`).
+/// Embedded authoritative `SKILL.md` and progressive-disclosure references for the official Preen Skill.
 pub const BUILTIN_PREEN_SKILL_MD: &str = include_str!("../../skills/preen/SKILL.md");
+pub const BUILTIN_PREEN_REF_WORKFLOWS_MD: &str =
+    include_str!("../../skills/preen/references/workflows-dag.md");
+pub const BUILTIN_PREEN_REF_ROUTING_MD: &str =
+    include_str!("../../skills/preen/references/routing-and-quota.md");
+pub const BUILTIN_PREEN_REF_AGENTS_MD: &str =
+    include_str!("../../skills/preen/references/agent-lifecycle.md");
 
-/// Writes or updates the official built-in `preen` Skill inside `~/.agents/skills/preen/SKILL.md`
-/// and returns its parsed `SkillEntry` ready for registration in `PreenConfig`.
+/// Writes or updates the official built-in `preen` Skill inside `~/.agents/skills/preen/`
+/// (including progressive-disclosure `references/*.md`) and returns its parsed `SkillEntry`
+/// ready for registration in `PreenConfig`.
 pub fn materialize_builtin_preen_skill(paths: &PreenPaths) -> Result<(PathBuf, SkillEntry)> {
-    paths.ensure_base_dirs()?;
+    fs::create_dir_all(paths.skills_store_dir()).with_context(|| {
+        format!(
+            "创建技能仓库目录失败：{}",
+            paths.skills_store_dir().display()
+        )
+    })?;
     let dest_dir = paths.skills_store_dir().join(BUILTIN_PREEN_SKILL_ID);
     if fs::symlink_metadata(&dest_dir).is_ok_and(|m| is_link_or_junction(&m)) {
         remove_entry_no_follow(&dest_dir)
             .with_context(|| format!("清理旧软链失败：{}", dest_dir.display()))?;
     }
-    fs::create_dir_all(&dest_dir)
-        .with_context(|| format!("创建内置技能目录失败：{}", dest_dir.display()))?;
+    let refs_dir = dest_dir.join("references");
+    fs::create_dir_all(&refs_dir)
+        .with_context(|| format!("创建内置技能参考目录失败：{}", refs_dir.display()))?;
     let md_path = dest_dir.join("SKILL.md");
     atomic_write_str(&md_path, BUILTIN_PREEN_SKILL_MD)?;
+    atomic_write_str(
+        &refs_dir.join("workflows-dag.md"),
+        BUILTIN_PREEN_REF_WORKFLOWS_MD,
+    )?;
+    atomic_write_str(
+        &refs_dir.join("routing-and-quota.md"),
+        BUILTIN_PREEN_REF_ROUTING_MD,
+    )?;
+    atomic_write_str(
+        &refs_dir.join("agent-lifecycle.md"),
+        BUILTIN_PREEN_REF_AGENTS_MD,
+    )?;
 
     let parsed = parse_skill_markdown(BUILTIN_PREEN_SKILL_MD);
     let entry = SkillEntry {
@@ -1372,20 +1420,56 @@ fn list_skills_recursive(
     }
 }
 
+fn ensure_within_checkout_root(checkout_dir: &Path, candidate: &Path) -> Result<()> {
+    let canon_root = fs::canonicalize(checkout_dir)
+        .with_context(|| format!("解析 Git 检出根目录失败：{}", checkout_dir.display()))?;
+    let canon_cand = fs::canonicalize(candidate)
+        .with_context(|| format!("解析技能目录失败：{}", candidate.display()))?;
+    if !canon_cand.starts_with(&canon_root) {
+        bail!(
+            "安全拦截：技能目录越出 Git 仓库检出边界（{} -> {}）",
+            candidate.display(),
+            canon_cand.display()
+        );
+    }
+    if let Some((md, _)) = find_skill_markdown_file(candidate) {
+        let canon_md = fs::canonicalize(&md)
+            .with_context(|| format!("解析 SKILL.md 路径失败：{}", md.display()))?;
+        if !canon_md.starts_with(&canon_root) {
+            bail!(
+                "安全拦截：SKILL.md 符号链接越出 Git 仓库检出边界（{} -> {}）",
+                md.display(),
+                canon_md.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn locate_skill_dir_in_checkout(
     checkout_dir: &Path,
     subpath: Option<&str>,
     explicit_id: Option<&str>,
 ) -> Result<(PathBuf, Option<String>)> {
     if let Some(sub) = subpath {
+        if Path::new(sub).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            bail!("安全拦截：非法的 Git 子目录路径 `{sub}`");
+        }
         let candidate = checkout_dir.join(sub);
         if find_skill_markdown_file(&candidate).is_some() {
+            ensure_within_checkout_root(checkout_dir, &candidate)?;
             return Ok((candidate, Some(sub.to_string())));
         }
         bail!("Git 仓库子目录 `{sub}` 中未找到 SKILL.md");
     }
 
     if find_skill_markdown_file(checkout_dir).is_some() {
+        ensure_within_checkout_root(checkout_dir, checkout_dir)?;
         return Ok((checkout_dir.to_path_buf(), None));
     }
 
@@ -1398,6 +1482,7 @@ fn locate_skill_dir_in_checkout(
         ] {
             let candidate = checkout_dir.join(&rel);
             if find_skill_markdown_file(&candidate).is_some() {
+                ensure_within_checkout_root(checkout_dir, &candidate)?;
                 return Ok((candidate, Some(rel)));
             }
         }
@@ -1407,12 +1492,14 @@ fn locate_skill_dir_in_checkout(
     if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty())
         && let Some(matched) = found.iter().find(|s| s.id == id)
     {
+        ensure_within_checkout_root(checkout_dir, &matched.dir)?;
         let rel = (!matched.rel_path.is_empty()).then(|| matched.rel_path.clone());
         return Ok((matched.dir.clone(), rel));
     }
 
     if found.len() == 1 {
         let item = &found[0];
+        ensure_within_checkout_root(checkout_dir, &item.dir)?;
         let rel = (!item.rel_path.is_empty()).then(|| item.rel_path.clone());
         return Ok((item.dir.clone(), rel));
     }
@@ -1437,7 +1524,6 @@ pub fn import_git_skill(
     explicit_id: Option<&str>,
     extra_tags: Vec<String>,
 ) -> Result<(String, SkillEntry)> {
-    paths.ensure_base_dirs()?;
     let spec = parse_git_skill_spec(raw_url, explicit_subpath, explicit_ref)?;
     let (stage, commit) = clone_git_repo_shallow(&spec.repo, spec.git_ref.as_deref())?;
     let checkout_dir = stage.path().join("repo");
@@ -1478,7 +1564,12 @@ pub fn import_git_skill(
         .context("无法从 Git 仓库或 SKILL.md 推导合法的技能 ID，请显式指定 ID")?;
 
     validate_safe_slug(&derived_id)?;
-    paths.ensure_base_dirs()?;
+    fs::create_dir_all(paths.skills_store_dir()).with_context(|| {
+        format!(
+            "创建技能仓库目录失败：{}",
+            paths.skills_store_dir().display()
+        )
+    })?;
     let dest_dir = paths.skills_store_dir().join(&derived_id);
     let tmp_dest = paths.skills_store_dir().join(format!(
         ".git-import-{derived_id}-{}.tmp",
@@ -1487,7 +1578,7 @@ pub fn import_git_skill(
     if fs::symlink_metadata(&tmp_dest).is_ok() {
         let _ = remove_entry_no_follow(&tmp_dest);
     }
-    copy_dir_recursive(&skill_dir, &tmp_dest)?;
+    copy_dir_recursive_bounded(&skill_dir, &tmp_dest, &checkout_dir)?;
     if fs::symlink_metadata(&dest_dir).is_ok() {
         remove_entry_no_follow(&dest_dir)
             .with_context(|| format!("替换旧技能目录失败：{}", dest_dir.display()))?;
@@ -1555,14 +1646,19 @@ pub fn refresh_git_skill_files(
         locate_skill_dir_in_checkout(&checkout_dir, subpath_clone.as_deref(), Some(skill_id))?;
     let parsed = validate_skill_dir(&skill_dir)?;
 
-    paths.ensure_base_dirs()?;
+    fs::create_dir_all(paths.skills_store_dir()).with_context(|| {
+        format!(
+            "创建技能仓库目录失败：{}",
+            paths.skills_store_dir().display()
+        )
+    })?;
     let tmp_dest = paths
         .skills_store_dir()
         .join(format!(".git-update-{skill_id}-{}.tmp", std::process::id()));
     if fs::symlink_metadata(&tmp_dest).is_ok() {
         let _ = remove_entry_no_follow(&tmp_dest);
     }
-    copy_dir_recursive(&skill_dir, &tmp_dest)?;
+    copy_dir_recursive_bounded(&skill_dir, &tmp_dest, &checkout_dir)?;
     if fs::symlink_metadata(&dest_dir).is_ok() {
         remove_entry_no_follow(&dest_dir)
             .with_context(|| format!("更新旧技能目录失败：{}", dest_dir.display()))?;
@@ -1613,13 +1709,16 @@ pub fn resolve_skill_entry_dir(
         SkillSource::Local { path } => paths.resolve_skill_source_dir(path),
         SkillSource::Git { subpath, .. } => {
             let primary = paths.skills_store_dir().join(id);
+            let parked = paths.parked_skills_store_dir().join(id);
             let legacy = paths.legacy_skills_store_dir().join(id);
-            let base = if fs::symlink_metadata(&primary).is_ok()
-                || fs::symlink_metadata(&legacy).is_err()
-            {
+            let base = if fs::symlink_metadata(&primary).is_ok() {
                 primary
-            } else {
+            } else if fs::symlink_metadata(&parked).is_ok() {
+                parked
+            } else if fs::symlink_metadata(&legacy).is_ok() {
                 legacy
+            } else {
+                primary
             };
             if find_skill_markdown_file(&base).is_some() {
                 base
@@ -1778,6 +1877,7 @@ pub fn remove_stored_skill(paths: &PreenPaths, id: &str) -> Result<()> {
     validate_safe_slug(id)?;
     for dir in [
         paths.skills_store_dir().join(id),
+        paths.parked_skills_store_dir().join(id),
         paths.legacy_skills_store_dir().join(id),
     ] {
         if fs::symlink_metadata(&dir).is_ok() {

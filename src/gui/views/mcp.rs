@@ -54,7 +54,12 @@ impl PreenAppView {
             .collect()
     }
 
-    pub(super) fn render_mcp_view(&self, p: &ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn render_mcp_view(
+        &self,
+        layout: crate::gui::shell::Viewport,
+        p: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let loc = self.ui_prefs.locale;
         let filter = self.runtime.mcp_filter;
         let filtered = self.filtered_mcp_servers(cx);
@@ -137,7 +142,7 @@ impl PreenAppView {
             .sum();
 
         let left_rail = div()
-            .w(ui_length(286.0))
+            .w(ui_length(layout.rail_width()))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -248,10 +253,11 @@ impl PreenAppView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .p(ui_length(24.0))
+            .py(ui_length(24.0))
+            .px(ui_length(layout.detail_padding()))
             .child(match selected_pair {
                 Some((id, entry)) => self
-                    .render_mcp_detail_pane(p, id, entry, cx)
+                    .render_mcp_detail_pane(layout, p, id, entry, cx)
                     .into_any_element(),
                 None => div()
                     .w_full()
@@ -480,6 +486,7 @@ impl PreenAppView {
 
     fn render_mcp_detail_pane(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         server_id: &str,
         entry: &McpServerEntry,
@@ -517,7 +524,8 @@ impl PreenAppView {
 
         let build_matrix = |agents: &[AgentId], cx: &mut Context<Self>| -> gpui::Div {
             let mut matrix = div().w_full().flex().flex_col().gap(ui_length(10.0));
-            for pair in agents.chunks(2) {
+            let cols = layout.matrix_columns();
+            for pair in agents.chunks(cols) {
                 let mut row = div().w_full().flex().gap(ui_length(10.0));
                 for &agent in pair {
                     let is_on = entry.agents.contains(&agent);
@@ -560,7 +568,7 @@ impl PreenAppView {
                         }),
                     )));
                 }
-                if pair.len() == 1 {
+                for _ in 0..crate::gui::shell::empty_slots(cols, pair.len()) {
                     row = row.child(div().flex_1().min_w_0());
                 }
                 matrix = matrix.child(row);
@@ -584,7 +592,6 @@ impl PreenAppView {
 
         div()
             .w_full()
-            .max_w(ui_length(860.0))
             .flex()
             .flex_col()
             .gap(ui_length(20.0))

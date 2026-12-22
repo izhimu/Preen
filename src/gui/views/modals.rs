@@ -38,8 +38,10 @@ use crate::{
 };
 
 impl PreenAppView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_active_modal(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         modal: &ActiveModal,
         progress: f32,
@@ -49,7 +51,7 @@ impl PreenAppView {
     ) -> AnyElement {
         match modal {
             ActiveModal::Settings => {
-                self.render_settings_workbench(p, progress, interactive, scrim_corners, cx)
+                self.render_settings_workbench(layout, p, progress, interactive, scrim_corners, cx)
             }
             ActiveModal::CommandPalette => {
                 self.render_command_palette_modal(p, progress, interactive, scrim_corners, cx)
@@ -60,9 +62,15 @@ impl PreenAppView {
             ActiveModal::SkillSources => {
                 self.render_skill_sources_modal(p, progress, interactive, scrim_corners, cx)
             }
-            ActiveModal::AgentBatch(agent) => {
-                self.render_agent_batch_modal(p, *agent, progress, interactive, scrim_corners, cx)
-            }
+            ActiveModal::AgentBatch(agent) => self.render_agent_batch_modal(
+                layout,
+                p,
+                *agent,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
             ActiveModal::SkillCreateOrImport => {
                 self.render_skill_modal(p, progress, interactive, scrim_corners, cx)
             }
@@ -195,8 +203,10 @@ impl PreenAppView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_agent_batch_modal(
         &self,
+        layout: crate::gui::shell::Viewport,
         p: &ThemePalette,
         agent: AgentId,
         progress: f32,
@@ -204,6 +214,7 @@ impl PreenAppView {
         scrim_corners: Corners<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (modal_width, modal_height) = layout.batch_size();
         let loc = self.ui_prefs.locale;
         let query = self
             .batch_search_input
@@ -488,6 +499,7 @@ impl PreenAppView {
         );
 
         apply_stateful_corners(div().id("modal-agent-batch-scrim"), scrim_corners)
+            .max_h_full()
             .absolute()
             .inset_0()
             .p(ui_length(20.0))
@@ -506,10 +518,9 @@ impl PreenAppView {
                     .relative()
                     .top(ui_length((1.0 - prog) * 12.0))
                     .opacity(prog)
-                    .w(ui_length(860.0))
-                    .h(ui_length(620.0))
+                    .w(ui_length(modal_width))
                     .max_w_full()
-                    .max_h_full()
+                    .max_h(ui_length(modal_height))
                     .rounded(ui_length(14.0))
                     .bg(p.surface)
                     .border_1()
@@ -725,7 +736,7 @@ impl PreenAppView {
                         div()
                             .id("agent-batch-modal-scroll")
                             .w_full()
-                            .flex_1()
+                            .flex_auto()
                             .min_h_0()
                             .overflow_y_scroll()
                             .px(ui_length(22.0))

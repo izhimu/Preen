@@ -1595,3 +1595,735 @@ printf "LEGACY_ARGS:%s\n" "$*"
     assert_eq!(flow_show_json["id"].as_str(), Some("ai-direct-flow"));
     assert_eq!(flow_show_json["stages"].as_array().map(Vec::len), Some(2));
 }
+
+#[test]
+fn regression_security_readonly_sandbox_symlink_escape_adapters_and_parked_skills() {
+    let bin = env!("CARGO_BIN_EXE_preen");
+
+    // 1. Read-only filesystem test (Unix `0o555`) + `--json` structured error contract
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_tmp = tempfile::tempdir().expect("ro tempdir");
+        let ro_home = ro_tmp.path().join("home");
+        fs::create_dir_all(&ro_home).unwrap();
+        let ro_parent = ro_tmp.path().join("readonly_parent");
+        fs::create_dir_all(&ro_parent).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let ro_cfg = ro_parent.join("preen_cfg");
+        let ro_data = ro_parent.join("preen_data");
+        let scan_ro = Command::new(bin)
+            .args(["scan", "--json"])
+            .env("PREEN_HOME_DIR", &ro_home)
+            .env("PREEN_CONFIG_DIR", &ro_cfg)
+            .env("PREEN_DATA_DIR", &ro_data)
+            .output()
+            .expect("run scan in ro sandbox");
+        let route_ro = Command::new(bin)
+            .args(["route", "list", "--json"])
+            .env("PREEN_HOME_DIR", &ro_home)
+            .env("PREEN_CONFIG_DIR", &ro_cfg)
+            .env("PREEN_DATA_DIR", &ro_data)
+            .output()
+            .expect("run route list in ro sandbox");
+        let err_json_out = Command::new(bin)
+            .args(["flow", "show", "nonexistent-flow", "--json"])
+            .env("PREEN_HOME_DIR", &ro_home)
+            .env("PREEN_CONFIG_DIR", &ro_cfg)
+            .env("PREEN_DATA_DIR", &ro_data)
+            .output()
+            .expect("run failing json cmd");
+
+        // Restore permissions so TempDir cleanup succeeds
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            scan_ro.status.success(),
+            "read-only `scan --json` failed on read-only FS: {}",
+            String::from_utf8_lossy(&scan_ro.stderr)
+        );
+        assert!(
+            route_ro.status.success(),
+            "read-only `route list --json` failed on read-only FS: {}",
+            String::from_utf8_lossy(&route_ro.stderr)
+        );
+        assert!(!err_json_out.status.success());
+        let err_payload: serde_json::Value =
+            serde_json::from_slice(&err_json_out.stdout).expect("structured JSON error on stdout");
+        assert_eq!(err_payload["ok"].as_bool(), Some(false));
+        assert!(err_payload["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = PreenPaths::for_root(tmp.path());
+    let home = paths.home_dir.clone();
+    let cfg_dir = paths.config_dir.clone();
+    let data_dir = paths.data_dir.clone();
+    fs::create_dir_all(&home).unwrap();
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("PREEN_HOME_DIR", &home)
+            .env("PREEN_CONFIG_DIR", &cfg_dir)
+            .env("PREEN_DATA_DIR", &data_dir)
+            .output()
+            .expect("run preen cli")
+    };
+
+    // 2. Symlink escape rejection during local skill import
+    #[cfg(unix)]
+    {
+        let outside_secret = tmp.path().join("outside-secret.txt");
+        fs::write(&outside_secret, "TOP_SECRET_HOST_DATA").unwrap();
+        let malicious_skill = tmp.path().join("evil-skill");
+        fs::create_dir_all(&malicious_skill).unwrap();
+        fs::write(
+            malicious_skill.join("SKILL.md"),
+            "---\nname: evil-skill\ndescription: attempts symlink escape\n---\n# Evil\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_secret, malicious_skill.join("leaked.txt")).unwrap();
+
+        let imp_evil = run_cli(&[
+            "skill",
+            "import",
+            malicious_skill.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(
+            !imp_evil.status.success(),
+            "symlink escaping skill directory must be rejected"
+        );
+        assert!(
+            !paths
+                .skills_store_dir()
+                .join("evil-skill")
+                .join("leaked.txt")
+                .exists()
+        );
+    }
+
+    // 3. OMP uppercase literal preservation & `disabledServers`, plus Codex `env_vars` & inline comments
+    let omp_cfg = adapter_for(AgentId::Omp).config_path(&paths);
+    fs::create_dir_all(omp_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &omp_cfg,
+        r#"{
+  "disabledServers": ["muted-omp", "active-omp"],
+  "mcpServers": {
+    "omp-lit": {
+      "command": "node",
+      "args": ["STDIO"],
+      "env": {
+        "LOG_LEVEL": "INFO",
+        "OMP_API_KEY": "OMP_REAL_SECRET_VAR"
+      }
+    },
+    "muted-omp": {
+      "command": "npx",
+      "args": ["-y", "muted-pkg"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let omp_read = adapter_for(AgentId::Omp).read_mcp_servers(&paths).unwrap();
+    assert!(
+        !omp_read.contains_key("muted-omp"),
+        "OMP disabledServers entry must not be read as active"
+    );
+    let omp_lit = &omp_read["omp-lit"];
+    assert_eq!(omp_lit.args, vec!["STDIO".to_string()]);
+    assert_eq!(
+        omp_lit.env.get("LOG_LEVEL").map(String::as_str),
+        Some("INFO"),
+        "ordinary uppercase enum literals like INFO must not be corrupted into ${{env:INFO}}"
+    );
+    assert_eq!(
+        omp_lit.env.get("OMP_API_KEY").map(String::as_str),
+        Some("${env:OMP_REAL_SECRET_VAR}")
+    );
+    // Writing `active-omp` as enabled removes it from `disabledServers` while keeping `muted-omp`
+    adapter_for(AgentId::Omp)
+        .upsert_or_remove_mcp(&paths, "active-omp", Some(omp_lit), 3)
+        .unwrap();
+    let omp_raw_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&omp_cfg).unwrap()).unwrap();
+    let disabled_after: Vec<&str> = omp_raw_after["disabledServers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(disabled_after, vec!["muted-omp"]);
+
+    let codex_cfg = adapter_for(AgentId::Codex).config_path(&paths);
+    fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &codex_cfg,
+        r#"# Top-level Codex comment
+model = "gpt-5.4" # inline model comment
+
+[mcp_servers.codex-fwd]
+command = "npx" # keep command comment
+args = ["-y", "demo-mcp"]
+env_vars = ["OPENAI_API_KEY", "CUSTOM_TOKEN"]
+
+[mcp_servers.codex-fwd.env]
+STATIC_MODE = "FAST"
+"#,
+    )
+    .unwrap();
+    let codex_read = adapter_for(AgentId::Codex)
+        .read_mcp_servers(&paths)
+        .unwrap();
+    let fwd = &codex_read["codex-fwd"];
+    assert_eq!(
+        fwd.env.get("OPENAI_API_KEY").map(String::as_str),
+        Some("${env:OPENAI_API_KEY}")
+    );
+    assert_eq!(fwd.env.get("STATIC_MODE").map(String::as_str), Some("FAST"));
+    adapter_for(AgentId::Codex)
+        .upsert_or_remove_mcp(&paths, "codex-fwd", Some(fwd), 3)
+        .unwrap();
+    let codex_after = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(codex_after.contains("# inline model comment"));
+    assert!(codex_after.contains("env_vars = ["));
+    assert!(codex_after.contains("\"OPENAI_API_KEY\""));
+
+    // 4. `mcp list --json` masks raw secrets by default and `--reveal` shows them
+    let add_sec = run_cli(&[
+        "mcp",
+        "add",
+        "list-mask-srv",
+        "--transport",
+        "http",
+        "--url",
+        "https://api.example.com/mcp",
+        "--header",
+        "Authorization=Bearer sk-live-raw-secret-99887766",
+        "--json",
+    ]);
+    assert!(add_sec.status.success());
+    let list_masked = run_cli(&["mcp", "list", "--json"]);
+    assert!(list_masked.status.success());
+    let masked_str = String::from_utf8_lossy(&list_masked.stdout);
+    assert!(
+        !masked_str.contains("sk-live-raw-secret-99887766"),
+        "`mcp list --json` leaked raw secret: {masked_str}"
+    );
+    let list_revealed = run_cli(&["mcp", "list", "--reveal", "--json"]);
+    assert!(list_revealed.status.success());
+    assert!(String::from_utf8_lossy(&list_revealed.stdout).contains("sk-live-raw-secret-99887766"));
+
+    // 5. `skill install-self` progressive disclosure references + physical park/unpark of universal store skills
+    fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+    let self_inst = run_cli(&["skill", "install-self", "--json"]);
+    assert!(self_inst.status.success());
+    for ref_name in [
+        "workflows-dag.md",
+        "routing-and-quota.md",
+        "agent-lifecycle.md",
+    ] {
+        assert!(
+            paths
+                .skills_store_dir()
+                .join("preen/references")
+                .join(ref_name)
+                .is_file(),
+            "missing progressive disclosure reference `{ref_name}`"
+        );
+    }
+
+    let new_park = run_cli(&[
+        "skill",
+        "new",
+        "parkable-skill",
+        "--description",
+        "Test universal parking",
+        "--body",
+        "# Parkable",
+        "--agent",
+        "universal,codex",
+        "--json",
+    ]);
+    assert!(new_park.status.success());
+    assert!(
+        paths
+            .skills_store_dir()
+            .join("parkable-skill/SKILL.md")
+            .is_file()
+    );
+
+    let dis_univ = run_cli(&[
+        "skill",
+        "disable",
+        "parkable-skill",
+        "--agent",
+        "universal",
+        "--json",
+    ]);
+    assert!(dis_univ.status.success());
+    assert!(
+        !paths.skills_store_dir().join("parkable-skill").exists(),
+        "disabling universal must relocate store-backed skill out of ~/.agents/skills"
+    );
+    assert!(
+        paths
+            .parked_skills_store_dir()
+            .join("parkable-skill/SKILL.md")
+            .is_file(),
+        "parked skill must reside in parked-skills store"
+    );
+    assert!(
+        home.join(".codex/skills/parkable-skill/SKILL.md").is_file(),
+        "explicit codex mount must remain intact after universal parking"
+    );
+
+    let re_univ = run_cli(&[
+        "skill",
+        "enable",
+        "parkable-skill",
+        "--agent",
+        "universal",
+        "--json",
+    ]);
+    assert!(re_univ.status.success());
+    assert!(
+        paths
+            .skills_store_dir()
+            .join("parkable-skill/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        !paths
+            .parked_skills_store_dir()
+            .join("parkable-skill")
+            .exists()
+    );
+
+    // 6. Workflow `flow-*` triggers must NEVER be self-cannibalized into `[skills]` by `auto`,
+    //    and `auto --on-conflict rename` must be idempotent across repeated runs!
+    let wf_json = serde_json::json!({
+        "id": "anti-cannibal",
+        "name": "Anti Cannibal Flow",
+        "description": "Ensure compiled flow-* skills are never auto-imported as unmanaged skills",
+        "stages": [{
+            "id": "only",
+            "title": "Only",
+            "kind": "task",
+            "instruction": "Write .preen/flow/{{slug}}/out.md",
+            "outputs": [".preen/flow/{{slug}}/out.md"]
+        }]
+    })
+    .to_string();
+    let wf_set = run_cli(&[
+        "flow",
+        "set",
+        "--data",
+        &wf_json,
+        "--agent",
+        "codex,antigravity",
+        "--json",
+    ]);
+    assert!(wf_set.status.success());
+
+    // Seed a conflicting MCP server in OMP with the same key `list-mask-srv` but different URL
+    fs::write(
+        &omp_cfg,
+        r#"{
+  "mcpServers": {
+    "list-mask-srv": {
+      "type": "http",
+      "url": "https://different.example.com/mcp"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let auto1 = run_cli(&["auto", "--on-conflict", "rename", "--json"]);
+    assert!(auto1.status.success());
+    let auto2 = run_cli(&["auto", "--on-conflict", "rename", "--json"]);
+    assert!(auto2.status.success());
+
+    let cfg_loaded = PreenConfig::load_or_default(&paths).unwrap();
+    assert!(
+        !cfg_loaded.skills.contains_key("flow-anti-cannibal"),
+        "compiled workflow trigger `flow-anti-cannibal` was falsely cannibalized into `[skills]`!"
+    );
+    assert!(
+        cfg_loaded.mcp_servers.contains_key("list-mask-srv-omp"),
+        "expected single suffixed `list-mask-srv-omp`"
+    );
+    assert!(
+        !cfg_loaded
+            .mcp_servers
+            .keys()
+            .any(|k| k.contains("-omp-omp")),
+        "RenameWithSuffix was not idempotent on second run: {:?}",
+        cfg_loaded.mcp_servers.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn regression_superpowers_lite_v2_conditional_dag_sha256_lock_and_attempt_archiving() {
+    use preen::core::workflow::{approve_current_stage_checked, load_workflow_definition};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = PreenPaths::for_root(tmp.path());
+    let home = paths.home_dir.clone();
+    let cfg_dir = paths.config_dir.clone();
+    let data_dir = paths.data_dir.clone();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".omp/agent")).unwrap();
+    fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+    let bin = env!("CARGO_BIN_EXE_preen");
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("PREEN_HOME_DIR", &home)
+            .env("PREEN_CONFIG_DIR", &cfg_dir)
+            .env("PREEN_DATA_DIR", &data_dir)
+            .output()
+            .expect("run preen cli")
+    };
+
+    let superpowers_v2 = serde_json::json!({
+        "id": "superpowers-lite",
+        "name": "Superpowers Lite 工程交付流",
+        "description": "分级自适应 Superpowers 研发工作流",
+        "tags": ["superpowers", "tdd", "adaptive-dag"],
+        "stages": [
+            {
+                "id": "triage",
+                "title": "复杂度分流与基线测试探针",
+                "kind": "triage",
+                "role": "fast",
+                "instruction": "勘察任务 {{task}}",
+                "outputs": [".preen/flow/{{slug}}/00-triage.md", ".preen/flow/{{slug}}/verify.sh"]
+            },
+            {
+                "id": "brainstorm",
+                "title": "需求澄清与分级设计对齐",
+                "kind": "interactive",
+                "instruction": "对齐设计 {{task}}",
+                "inputs": [".preen/flow/{{slug}}/00-triage.md"],
+                "outputs": [".preen/flow/{{slug}}/01-design.md"],
+                "require_approval": true,
+                "transitions": [{
+                    "match_file": ".preen/flow/{{slug}}/00-triage.md",
+                    "match_pattern": "^COMPLEXITY:\\s*S$",
+                    "goto": "implement"
+                }]
+            },
+            {
+                "id": "plan",
+                "title": "原子任务拆解与门禁脚本锁定",
+                "kind": "task",
+                "role": "design",
+                "instruction": "拆解计划",
+                "inputs": [".preen/flow/{{slug}}/01-design.md"],
+                "outputs": [".preen/flow/{{slug}}/02-plan.md", ".preen/flow/{{slug}}/verify.sh"]
+            },
+            {
+                "id": "implement",
+                "title": "TDD 实现与根因排错",
+                "kind": "task",
+                "role": "code",
+                "instruction": "TDD 实现",
+                "inputs": [".preen/flow/{{slug}}/01-design.md"],
+                "outputs": [".preen/flow/{{slug}}/03-impl.md"]
+            },
+            {
+                "id": "verify",
+                "title": "两段式独立审查与实证测试门禁",
+                "kind": "verify",
+                "role": "review",
+                "instruction": "独立审查",
+                "inputs": [".preen/flow/{{slug}}/01-design.md", ".preen/flow/{{slug}}/03-impl.md"],
+                "outputs": [".preen/flow/{{slug}}/04-verify.md"],
+                "check_command": "(grep -Eq '^VERDICT:[[:space:]]*PASS[[:space:]]*$' .preen/flow/{{slug}}/04-verify.md || exit 1) && sh -eu .preen/flow/{{slug}}/verify.sh",
+                "on_fail_goto": "implement",
+                "max_retries": 3
+            },
+            {
+                "id": "finish",
+                "title": "交互式收尾核验与交付归档",
+                "kind": "interactive",
+                "instruction": "收尾交付",
+                "inputs": [".preen/flow/{{slug}}/01-design.md", ".preen/flow/{{slug}}/04-verify.md"],
+                "outputs": [".preen/flow/{{slug}}/05-delivery.md"]
+            }
+        ]
+    })
+    .to_string();
+
+    let set_out = run_cli(&[
+        "flow",
+        "set",
+        "--data",
+        &superpowers_v2,
+        "--agent",
+        "codex,omp,antigravity",
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let agy_md =
+        fs::read_to_string(home.join(".gemini/antigravity/skills/flow-superpowers-lite/SKILL.md"))
+            .unwrap();
+    let codex_md =
+        fs::read_to_string(home.join(".codex/skills/flow-superpowers-lite/SKILL.md")).unwrap();
+    assert!(!agy_md.contains("disable-model-invocation: true"));
+    assert!(codex_md.contains("disable-model-invocation: true"));
+
+    let def = load_workflow_definition(&paths, "superpowers-lite", None).unwrap();
+    let proj = tmp.path().join("demo-repo");
+    fs::create_dir_all(&proj).unwrap();
+
+    // --- Case A: `COMPLEXITY: S` skips `plan`, enforces SHA-256 contract lock & `.attempt-1` archiving ---
+    let start_s = run_cli(&[
+        "flow",
+        "start",
+        "superpowers-lite",
+        "--slug",
+        "fix-typo",
+        "--task",
+        "Fix button label typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(start_s.status.success());
+    let s_dir = proj.join(".preen/flow/fix-typo");
+    fs::write(
+        s_dir.join("00-triage.md"),
+        "COMPLEXITY: S\nBASELINE_TEST: PASS\n",
+    )
+    .unwrap();
+    fs::write(
+        s_dir.join("verify.sh"),
+        "#!/bin/sh\nset -eu\ntest -f app_fixed.txt\n",
+    )
+    .unwrap();
+
+    // Advance triage -> brainstorm
+    let to_bs = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let bs_json: serde_json::Value = serde_json::from_slice(&to_bs.stdout).unwrap();
+    assert_eq!(bs_json["stage_id"].as_str(), Some("brainstorm"));
+
+    // 1) Non-interactive subprocess calling `preen flow approve` must be blocked!
+    let ai_approve = run_cli(&[
+        "flow",
+        "approve",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !ai_approve.status.success(),
+        "non-TTY subprocess `flow approve` must be rejected to prevent AI self-approval"
+    );
+
+    // 2) Pre-approving via GUI helper BEFORE `01-design.md` exists must ALSO fail!
+    assert!(
+        approve_current_stage_checked(&proj, &def, "fix-typo").is_err(),
+        "pre-approval before required output exists must fail"
+    );
+
+    // Write `01-design.md`, approve via checked human gate -> conditional transition skips `plan` -> `implement`!
+    fs::write(s_dir.join("01-design.md"), "# Micro-spec\nFix label.\n").unwrap();
+    approve_current_stage_checked(&proj, &def, "fix-typo").unwrap();
+    let to_impl = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let impl_json: serde_json::Value = serde_json::from_slice(&to_impl.stdout).unwrap();
+    assert_eq!(
+        impl_json["stage_id"].as_str(),
+        Some("implement"),
+        "COMPLEXITY: S must fast-track directly from brainstorm to implement, skipping plan!"
+    );
+
+    // 3) Tamper with locked `verify.sh` during `implement` -> Gate 0 blocks for SHA-256 contract violation!
+    fs::write(s_dir.join("03-impl.md"), "- [x] Updated label\n").unwrap();
+    fs::write(s_dir.join("verify.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    let tampered = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let tampered_json: serde_json::Value = serde_json::from_slice(&tampered.stdout).unwrap();
+    assert_eq!(tampered_json["status"].as_str(), Some("blocked_gate"));
+    assert!(
+        tampered_json["blocker"]
+            .as_str()
+            .unwrap_or("")
+            .contains("安全门禁拦截"),
+        "expected SHA-256 tamper block, got: {tampered_json}"
+    );
+
+    // Restore authentic `verify.sh` -> advances to `verify`
+    fs::write(
+        s_dir.join("verify.sh"),
+        "#!/bin/sh\nset -eu\ntest -f app_fixed.txt\n",
+    )
+    .unwrap();
+    let to_ver = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let ver_json: serde_json::Value = serde_json::from_slice(&to_ver.stdout).unwrap();
+    assert_eq!(ver_json["stage_id"].as_str(), Some("verify"));
+
+    // 4) Fail `verify` (`app_fixed.txt` missing) -> rolls back to `implement` AND archives `.attempt-1`!
+    fs::write(
+        s_dir.join("04-verify.md"),
+        "Review round 1\nVERDICT: PASS\n",
+    )
+    .unwrap();
+    let rb = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let rb_json: serde_json::Value = serde_json::from_slice(&rb.stdout).unwrap();
+    assert_eq!(rb_json["stage_id"].as_str(), Some("implement"));
+    assert!(!s_dir.join("03-impl.md").exists());
+    assert!(!s_dir.join("04-verify.md").exists());
+    assert!(s_dir.join("03-impl.md.attempt-1").is_file());
+    assert!(s_dir.join("04-verify.md.attempt-1").is_file());
+
+    // Round 2: create `app_fixed.txt`, write fresh `03-impl.md` & `04-verify.md` -> passes `verify` -> `finish` -> `completed`!
+    fs::write(proj.join("app_fixed.txt"), "fixed\n").unwrap();
+    fs::write(s_dir.join("03-impl.md"), "- [x] Fixed app_fixed.txt\n").unwrap();
+    let to_ver2 = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&to_ver2.stdout).unwrap()["stage_id"].as_str(),
+        Some("verify")
+    );
+    fs::write(
+        s_dir.join("04-verify.md"),
+        "Empirical run exit 0\nVERDICT: PASS\n",
+    )
+    .unwrap();
+    let to_fin = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let fin_json: serde_json::Value = serde_json::from_slice(&to_fin.stdout).unwrap();
+    assert_eq!(fin_json["stage_id"].as_str(), Some("finish"));
+    assert_eq!(fin_json["stage_kind"].as_str(), Some("interactive"));
+
+    fs::write(s_dir.join("05-delivery.md"), "# Delivered\n").unwrap();
+    let done_s = run_cli(&[
+        "flow",
+        "next",
+        "fix-typo",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let done_json: serde_json::Value = serde_json::from_slice(&done_s.stdout).unwrap();
+    assert_eq!(done_json["status"].as_str(), Some("completed"));
+
+    // --- Case B: `COMPLEXITY: M` enters `plan` and re-locks refined `verify.sh` ---
+    let start_m = run_cli(&[
+        "flow",
+        "start",
+        "superpowers-lite",
+        "--slug",
+        "multi-mod",
+        "--task",
+        "Add multi-module cache",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(start_m.status.success());
+    let m_dir = proj.join(".preen/flow/multi-mod");
+    fs::write(
+        m_dir.join("00-triage.md"),
+        "COMPLEXITY: M\nBASELINE_TEST: PASS\n",
+    )
+    .unwrap();
+    fs::write(m_dir.join("verify.sh"), "#!/bin/sh\nset -eu\ntrue\n").unwrap();
+    let _ = run_cli(&[
+        "flow",
+        "next",
+        "multi-mod",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    fs::write(m_dir.join("01-design.md"), "# Design M\n").unwrap();
+    approve_current_stage_checked(&proj, &def, "multi-mod").unwrap();
+    let to_plan = run_cli(&[
+        "flow",
+        "next",
+        "multi-mod",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let plan_json: serde_json::Value = serde_json::from_slice(&to_plan.stdout).unwrap();
+    assert_eq!(
+        plan_json["stage_id"].as_str(),
+        Some("plan"),
+        "COMPLEXITY: M must proceed to plan stage!"
+    );
+    // `plan` refines `verify.sh` and outputs `02-plan.md` -> new `verify.sh` hash is locked for downstream stages
+    fs::write(m_dir.join("02-plan.md"), "- [ ] Task 1: cache module\n").unwrap();
+    fs::write(
+        m_dir.join("verify.sh"),
+        "#!/bin/sh\nset -eu\ntest -f app_fixed.txt\n",
+    )
+    .unwrap();
+    let m_to_impl = run_cli(&[
+        "flow",
+        "next",
+        "multi-mod",
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let m_impl_json: serde_json::Value = serde_json::from_slice(&m_to_impl.stdout).unwrap();
+    assert_eq!(m_impl_json["stage_id"].as_str(), Some("implement"));
+}

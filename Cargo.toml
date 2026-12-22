@@ -1,6 +1,6 @@
 [package]
 name = "preen"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.92"
 description = "Local AI Skills, MCP servers, 21-Agent lifecycle, live Provider quotas, and deterministic Stage DAG workflow manager across 16 coding clients"
@@ -31,7 +31,7 @@ gpui = { version = "=0.3.0", optional = true }
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 open = { version = "5", optional = true }
-perch-ui = { git = "https://github.com/izhimu/perch-ui.git", rev = "d0a0f379d75fa1348457445aa2abe1b475e06523", optional = true }
+perch-ui = { git = "https://github.com/izhimu/perch-ui.git", rev = "3b93580448447bd609ca8dfc232efb07c4a7e50f", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 semver = "1"

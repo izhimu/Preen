@@ -23,12 +23,11 @@ use crate::{
             install_or_update_builtin_preen_skill, scan_host_agents, set_mcp_agents_enabled,
             set_skill_agents_enabled, update_managed_git_skill, upsert_managed_mcp,
         },
-        mcp_probe::probe_mcp_server,
         model::{
             AgentId, AgentScope, AutoConfigureOptions, ConflictStrategy, DetectionStatus,
             McpServerEntry, McpTransport, SkillSourceDirKind, SkillTarget,
         },
-        registry::{OwnershipLedger, PreenConfig},
+        registry::{OwnershipLedger, PreenConfig, with_locked_registry_and_ledger},
         skill_catalog::{build_skill_catalog, builtin_skill_directories},
         skill_store::{
             BUILTIN_PREEN_SKILL_ID, create_new_skill, import_git_skill, import_local_skill_dir,
@@ -39,9 +38,22 @@ use crate::{
             set_skill_target_enabled,
         },
     },
-    platform::{PreenPaths, expand_tilde},
+    platform::{PreenPaths, acquire_exclusive_file_lock, expand_tilde},
     update::{RELEASES_PAGE, UpdatePhase, Updater},
 };
+
+/// Marker error signalling that structured output has already been printed and the process should
+/// exit directly with the enclosed non-zero status code without emitting a duplicate error frame.
+#[derive(Debug)]
+pub struct SilentExitError(pub i32);
+
+impl std::fmt::Display for SilentExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit code {}", self.0)
+    }
+}
+
+impl std::error::Error for SilentExitError {}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,9 +81,14 @@ pub struct Cli {
     pub install_desktop: bool,
 
     /// Internal restart handoff flag waiting for the previous desktop process to exit
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[arg(long, hide = true)]
     pub after_update: bool,
+
+    /// Internal Windows restart handoff flag waiting for the previous desktop PID to exit
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub after_update_pid: Option<u32>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -164,6 +181,9 @@ pub enum Commands {
         /// 仅检查是否存在新版本，不下载或替换二进制
         #[arg(long)]
         check: bool,
+        /// 确认直接下载并安装可用更新（兼容非交互自动化脚本）
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -326,8 +346,12 @@ pub enum SkillDirCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum McpCommands {
-    /// 列出全部已纳管的 MCP 服务及各 Agent 启用状态
-    List,
+    /// 列出全部已纳管的 MCP 服务及各 Agent 启用状态（默认自动掩码敏感环境变量原值）
+    List {
+        /// 显示未掩码的原始环境变量与请求头值
+        #[arg(long)]
+        reveal: bool,
+    },
     /// 查看单个已纳管 MCP 服务的完整结构化配置（默认自动掩码敏感环境变量原值）
     Show {
         name: String,
@@ -417,9 +441,17 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if cli.after_update {
         crate::update::wait_for_old_desktop()?;
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(old_pid) = cli.after_update_pid {
+            crate::update::wait_for_old_process_pid(old_pid);
+        }
+        crate::update::cleanup_stale_windows_backups();
     }
 
     match cli.command {
@@ -451,9 +483,56 @@ fn launch_default_entry(as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn command_holds_immediate_registry_lock(cmd: &Commands) -> bool {
+    match cmd {
+        Commands::Scan { import, .. } => *import,
+        Commands::Auto { dry_run, .. } => !*dry_run,
+        Commands::Skill { action } => match action {
+            // Read-only or slow network commands (Git Import/Update lock around commit phase only)
+            SkillCommands::List { .. }
+            | SkillCommands::Show { .. }
+            | SkillCommands::Import { .. }
+            | SkillCommands::Update { .. } => false,
+            SkillCommands::Sync { dry_run, .. } => !*dry_run,
+            SkillCommands::Dir { action } => !matches!(action, SkillDirCommands::List),
+            SkillCommands::Adopt { .. }
+            | SkillCommands::New { .. }
+            | SkillCommands::Enable { .. }
+            | SkillCommands::Disable { .. }
+            | SkillCommands::Remove { .. }
+            | SkillCommands::Consolidate { .. }
+            | SkillCommands::InstallSelf { .. } => true,
+        },
+        Commands::Mcp { action } => {
+            !matches!(action, McpCommands::List { .. } | McpCommands::Show { .. })
+        }
+        Commands::Backup { .. }
+        | Commands::Doctor { .. }
+        | Commands::Agent { .. }
+        | Commands::Quota { .. }
+        | Commands::Update { .. } => false,
+        Commands::Provider { action } => !matches!(action, flow_cmd::ProviderCommands::List),
+        Commands::Route { action } => !matches!(
+            action,
+            flow_cmd::RouteCommands::List | flow_cmd::RouteCommands::Pick { .. }
+        ),
+        Commands::Flow { action } => matches!(
+            action,
+            flow_cmd::FlowCommands::Set { .. }
+                | flow_cmd::FlowCommands::Enable { .. }
+                | flow_cmd::FlowCommands::Disable { .. }
+                | flow_cmd::FlowCommands::Remove { .. }
+        ),
+    }
+}
+
 fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
     let paths = PreenPaths::resolve()?;
-    paths.ensure_base_dirs()?;
+    let _reg_guard = if command_holds_immediate_registry_lock(&cmd) {
+        Some(acquire_exclusive_file_lock(&paths.registry_lock_path())?)
+    } else {
+        None
+    };
     let mut config = PreenConfig::load_or_default(&paths)?;
     let mut ledger = OwnershipLedger::load_or_default(&paths)?;
 
@@ -636,18 +715,18 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                 } else {
                     import_local_skill_dir(&paths, &expanded, id.as_deref(), tags)?
                 };
-                config.skills.insert(skill_id.clone(), entry);
-                config.save(&paths)?;
-                if let Some(target_csv) = agent {
-                    apply_skill_target_csv(
-                        &paths,
-                        &mut config,
-                        &mut ledger,
-                        &skill_id,
-                        &target_csv,
-                        true,
-                    )?;
-                }
+                let target_csv_opt = agent.clone();
+                let (_, fresh_cfg, fresh_ledger) =
+                    with_locked_registry_and_ledger(&paths, |cfg, led| {
+                        cfg.skills.insert(skill_id.clone(), entry);
+                        if let Some(ref target_csv) = target_csv_opt {
+                            apply_skill_target_csv(&paths, cfg, led, &skill_id, target_csv, true)?;
+                        }
+                        Ok(())
+                    })?;
+                config = fresh_cfg;
+                ledger = fresh_ledger;
+                let _ = &ledger;
                 emit_status(
                     as_json,
                     "imported",
@@ -795,7 +874,8 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
 
                 let mut results = Vec::new();
                 for skill_id in target_ids {
-                    let sha = update_managed_git_skill(&paths, &mut config, &ledger, &skill_id)?;
+                    let sha =
+                        update_managed_git_skill(&paths, &mut config, &mut ledger, &skill_id)?;
                     results.push(json!({
                         "id": skill_id,
                         "updated": sha.is_some(),
@@ -1104,9 +1184,31 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
             },
         },
         Commands::Mcp { action } => match action {
-            McpCommands::List => {
+            McpCommands::List { reveal } => {
                 if as_json {
-                    println!("{}", serde_json::to_string_pretty(&config.mcp_servers)?);
+                    let masked_map: BTreeMap<String, McpServerEntry> = config
+                        .mcp_servers
+                        .iter()
+                        .map(|(id, entry)| {
+                            let mut clone = entry.clone();
+                            clone.env = entry
+                                .env
+                                .iter()
+                                .map(|(k, v)| {
+                                    (k.clone(), crate::secret::mask_display_value(k, v, reveal))
+                                })
+                                .collect();
+                            clone.headers = entry
+                                .headers
+                                .iter()
+                                .map(|(k, v)| {
+                                    (k.clone(), crate::secret::mask_display_value(k, v, reveal))
+                                })
+                                .collect();
+                            (id.clone(), clone)
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&masked_map)?);
                 } else if config.mcp_servers.is_empty() {
                     println!(
                         "当前尚未纳管任何 MCP 服务（可运行 `preen auto` 或 `preen mcp add`）。"
@@ -1290,10 +1392,8 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                     .collect(),
             };
 
-            let reports: Vec<_> = targets
-                .iter()
-                .map(|(id, entry)| probe_mcp_server(id, entry, timeout))
-                .collect();
+            let reports =
+                crate::core::mcp_probe::probe_mcp_servers_concurrent(&paths, &targets, timeout);
 
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&reports)?);
@@ -1318,6 +1418,9 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                         );
                     }
                 }
+            }
+            if reports.iter().any(|r| !r.ok) {
+                return Err(SilentExitError(1).into());
             }
         }
         Commands::Agent { action } => {
@@ -1359,32 +1462,65 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
                 flow_cmd::run_flow_command(as_json, &paths, &mut config, &mut ledger, other)?;
             }
         },
-        Commands::Update { check } => {
+        Commands::Update { check, yes: _ } => {
             let updater = Updater::default();
             updater.check()?;
             let mut snap = updater.snapshot();
+            let mut post_exit_installer_scheduled = false;
             if !check && snap.phase == UpdatePhase::Available && snap.supported {
                 updater.install()?;
+                post_exit_installer_scheduled = updater.apply_cli_post_install()?;
                 snap = updater.snapshot();
             }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {
-                println!(
-                    "Preen 当前版本：v{}{}",
-                    snap.current_version,
-                    snap.target_version
-                        .as_deref()
-                        .map(|v| format!(" → 最新版本：v{v}"))
-                        .unwrap_or_default()
-                );
+                let lang = crate::i18n::Language::current();
+                match lang {
+                    crate::i18n::Language::ZhCn => {
+                        println!(
+                            "Preen 当前版本：v{}{}",
+                            snap.current_version,
+                            snap.target_version
+                                .as_deref()
+                                .map(|v| format!(" → 最新版本：v{v}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                    crate::i18n::Language::EnUs => {
+                        println!(
+                            "Preen current version: v{}{}",
+                            snap.current_version,
+                            snap.target_version
+                                .as_deref()
+                                .map(|v| format!(" -> latest release: v{v}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
                 if let Some(msg) = &snap.message {
-                    println!("{msg}");
+                    println!("{}", crate::i18n::localize_updater_message(msg, lang));
                 }
                 if snap.phase == UpdatePhase::ReadyToRestart {
-                    println!("新版本已安装完成，重新启动 Preen 即可生效。");
+                    if post_exit_installer_scheduled {
+                        println!(
+                            "{}",
+                            lang.tr(
+                                "新版本安装包已校验就绪，当前命令退出后将自动启动 Windows Installer 完成升级。",
+                                "Verified MSI installer staged — Windows Installer will complete the upgrade automatically as this command exits.",
+                            )
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            lang.tr(
+                                "新版本已安装完成，重新启动 Preen 即可生效。",
+                                "Update installed — restart Preen to run the new version.",
+                            )
+                        );
+                    }
                 } else if snap.phase == UpdatePhase::Available && !snap.supported {
-                    println!("发行页：{RELEASES_PAGE}");
+                    println!("{}: {RELEASES_PAGE}", lang.tr("发行页", "Releases"));
                 }
             }
         }

@@ -162,13 +162,33 @@ impl AgentAdapter for AntigravityAdapter {
             }
             return Ok(());
         }
+        let primary = self.config_path(paths);
         mutate_json_mcp_server_with_schema(
-            &self.config_path(paths),
+            &primary,
             &backup_dir,
             backup_retention,
             server_id,
             entry,
             &ANTIGRAVITY_SCHEMA,
-        )
+        )?;
+        // Prevent split-brain when both legacy and unified mcp_config.json exist and secondary
+        // also contains `server_id`.
+        for cfg in self.all_config_paths(paths) {
+            if cfg != primary
+                && cfg.exists()
+                && read_json_mcp_servers_with_schema(&cfg, &ANTIGRAVITY_SCHEMA)
+                    .is_ok_and(|m| m.contains_key(server_id))
+            {
+                mutate_json_mcp_server_with_schema(
+                    &cfg,
+                    &backup_dir,
+                    backup_retention,
+                    server_id,
+                    entry,
+                    &ANTIGRAVITY_SCHEMA,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
