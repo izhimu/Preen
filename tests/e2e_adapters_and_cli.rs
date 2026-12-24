@@ -4496,7 +4496,8 @@ fn flow_snapshot_capture_nongit_excludes_limits_and_special_chars() {
     fs::write(ws.join(".preen/obs.json"), "{}").unwrap();
     fs::write(ws.join("Cargo.lock"), "lock-content-long").unwrap();
     fs::write(ws.join("tests/cfg.toml"), "k = 1\n").unwrap();
-    fs::write(ws.join("a:b.txt"), "ab").unwrap();
+    let special_name = if cfg!(windows) { "a b.txt" } else { "a:b.txt" };
+    fs::write(ws.join(special_name), "ab").unwrap();
     fs::write(ws.join("normal.txt"), "normal-content").unwrap();
     let w = ws.to_str().unwrap();
 
@@ -4510,7 +4511,7 @@ fn flow_snapshot_capture_nongit_excludes_limits_and_special_chars() {
     entry_paths(&v1["data"]["snapshot"], &mut paths);
     assert!(paths.contains(&"Cargo.lock"));
     assert!(paths.contains(&"tests/cfg.toml"));
-    assert!(paths.contains(&"a:b.txt"));
+    assert!(paths.contains(&special_name));
     assert!(!paths.iter().any(|p| p.starts_with(".preen")));
 
     let (v2, _) = task_ok_json(
@@ -4555,7 +4556,7 @@ fn flow_snapshot_capture_nongit_excludes_limits_and_special_chars() {
     let mut paths3 = Vec::new();
     entry_paths(&v3["data"]["snapshot"], &mut paths3);
     assert!(!paths3.contains(&"Cargo.lock"));
-    assert!(paths3.contains(&"a:b.txt"));
+    assert!(paths3.contains(&special_name));
 
     let (v4, _) = task_ok_json(
         &ws,
