@@ -68,4 +68,4 @@
 
 - [x] 新增 **Providers** 主视图与 `preen provider` / `preen quota` CLI：基于 `.preen-quota.lock` 排他锁与读时跨周期自动解锁管理多订阅池与单模型独立 429 冷却，支持 8 秒超时保护的本地额度探针命令。
 - [x] 新增 **Workflows** 双模工作台与 `preen route` / `preen flow` CLI：落地 `fast` / `design` / `code` / `review` 确定性角色路由器与 `~/.agents/skills/preen-routing-policy/SKILL.md` 自动生成。
-- [x] 实现 `~/.agents/workflows/*.toml` 阶段门禁状态机（产物相对路径校验、带环境变量隔离与超时的测试门禁自动打回回环、人工审批锁）、Codex `0.178+` 与旧版 CLI 参数自适应无头调度，以及跨客户端原生命令/工作流触发器无损编译挂载。
+- [x] 实现 `~/.agents/workflows/*.toml` 阶段门禁状态机（产物相对路径校验、带环境变量隔离与超时的测试门禁自动打回回环）、Codex `0.178+` 与旧版 CLI 参数自适应无头调度，以及跨客户端原生命令/工作流触发器无损编译挂载。

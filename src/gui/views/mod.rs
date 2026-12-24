@@ -221,7 +221,7 @@ pub struct PreenAppView {
     pub(super) model_roles_input: Entity<TextInput>,
     pub(super) model_priority_input: Entity<TextInput>,
 
-    // Workflow, Stage, Routing Role & Custom Bridge inputs
+    // Workflow, Stage, and Routing Role inputs
     pub(super) workflow_id_input: Entity<TextInput>,
     pub(super) workflow_name_input: Entity<TextInput>,
     pub(super) workflow_desc_input: Entity<TextInput>,
@@ -241,7 +241,6 @@ pub struct PreenAppView {
     pub(super) role_intents_input: Entity<TextInput>,
     pub(super) cand_model_input: Entity<TextInput>,
     pub(super) cand_provider_input: Entity<TextInput>,
-    pub(super) bridge_template_input: Entity<TextInput>,
 
     theme_fade: PaletteCrossfade,
     theme_was_animating: bool,
@@ -554,18 +553,6 @@ impl PreenAppView {
         let cand_provider_input = cx.new(|cx| {
             TextInput::monospace(cx, "", loc.tr("可选所属供应商 ID", "Optional provider ID"))
         });
-        let initial_bridge = config
-            .routing
-            .bridge_command_template
-            .clone()
-            .unwrap_or_default();
-        let bridge_template_input = cx.new(|cx| {
-            TextInput::monospace(
-                cx,
-                initial_bridge,
-                "<bridge-cmd> --agent {agent} --model {model} --prompt-file {prompt_file} --cwd {cwd}",
-            )
-        });
 
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
@@ -706,7 +693,7 @@ impl PreenAppView {
             ));
         }
 
-        // Workflow, Stage, Role, Candidate & Bridge inputs Enter submit
+        // Workflow, Stage, Role, and Candidate inputs Enter submit
         for inp in [
             &workflow_id_input,
             &workflow_name_input,
@@ -776,12 +763,6 @@ impl PreenAppView {
                 },
             ));
         }
-        subscriptions.push(cx.subscribe(
-            &bridge_template_input,
-            |this, _, _: &InputSubmitted, cx| {
-                this.save_bridge_command_template_ui(cx);
-            },
-        ));
 
         let updater = Updater::default();
         let initial_palette = ui_prefs.theme.palette();
@@ -1001,9 +982,9 @@ impl PreenAppView {
                 selected_role,
                 selected_stage_index: 0,
                 show_workflow_toml_source: false,
+                expanded_workflow_checks: BTreeSet::new(),
                 stage_draft_kind: WorkflowStageKind::Task,
                 stage_draft_pinned_agent: None,
-                stage_draft_require_approval: false,
                 stage_draft_worktree: false,
                 candidate_draft_agent: ManagedAgentId::Codex,
             },
@@ -1065,7 +1046,6 @@ impl PreenAppView {
             role_intents_input,
             cand_model_input,
             cand_provider_input,
-            bridge_template_input,
             theme_fade: PaletteCrossfade::new(initial_palette),
             theme_was_animating: false,
             last_blur_active: None,
@@ -3468,14 +3448,12 @@ impl PreenAppView {
         if let Some(reg_entry) = self.config.workflows.get_mut(&wf_id) {
             let enabled_agents: Vec<AgentId> = reg_entry.agents.iter().copied().collect();
             let retention = self.config.settings.backup_retention;
-            let backend = self.config.routing.backend;
             for agent in enabled_agents {
                 let _ = set_workflow_agent_enabled(
                     &self.paths,
                     &def,
                     reg_entry,
                     &mut self.ledger.managed_workflows,
-                    backend,
                     retention,
                     agent,
                     true,
@@ -3736,13 +3714,11 @@ impl PreenAppView {
         cx: &mut Context<Self>,
     ) {
         let retention = self.config.settings.backup_retention;
-        let backend = self.config.routing.backend;
         match delete_managed_workflow(
             &self.paths,
             workflow_id,
             &mut self.config.workflows,
             &mut self.ledger.managed_workflows,
-            backend,
             retention,
             true,
         ) {
@@ -3815,7 +3791,6 @@ impl PreenAppView {
             });
             self.runtime.stage_draft_kind = st.kind;
             self.runtime.stage_draft_pinned_agent = st.pinned_agent;
-            self.runtime.stage_draft_require_approval = st.require_approval;
             self.runtime.stage_draft_worktree = st.worktree_isolation;
         } else {
             let next_num = wf.stages.len() + 1;
@@ -3839,7 +3814,6 @@ impl PreenAppView {
                 .update(cx, |i, cx| i.set_text("3", cx));
             self.runtime.stage_draft_kind = WorkflowStageKind::Task;
             self.runtime.stage_draft_pinned_agent = None;
-            self.runtime.stage_draft_require_approval = false;
             self.runtime.stage_draft_worktree = false;
         }
         self.active_modal = Some(ActiveModal::WorkflowStageEditor {
@@ -3931,9 +3905,23 @@ impl PreenAppView {
             .unwrap_or(3)
             .clamp(1, 20);
 
-        let (existing_transitions, existing_next_stage) = editing_index
+        let (
+            existing_transitions,
+            existing_next_stage,
+            existing_host_instruction,
+            existing_worker_instruction,
+            existing_summary,
+        ) = editing_index
             .and_then(|idx| def.stages.get(idx))
-            .map(|st| (st.transitions.clone(), st.next_stage.clone()))
+            .map(|st| {
+                (
+                    st.transitions.clone(),
+                    st.next_stage.clone(),
+                    st.host_instruction.clone(),
+                    st.worker_instruction.clone(),
+                    st.summary.clone(),
+                )
+            })
             .unwrap_or_default();
 
         let new_stage = WorkflowStage {
@@ -3951,8 +3939,10 @@ impl PreenAppView {
             transitions: existing_transitions,
             next_stage: existing_next_stage,
             max_retries,
-            require_approval: self.runtime.stage_draft_require_approval,
             worktree_isolation: self.runtime.stage_draft_worktree,
+            host_instruction: existing_host_instruction,
+            worker_instruction: existing_worker_instruction,
+            summary: existing_summary,
         };
 
         if let Some(idx) = editing_index
@@ -3971,14 +3961,12 @@ impl PreenAppView {
         if let Some(reg_entry) = self.config.workflows.get_mut(&workflow_id) {
             let enabled_agents: Vec<AgentId> = reg_entry.agents.iter().copied().collect();
             let retention = self.config.settings.backup_retention;
-            let backend = self.config.routing.backend;
             for agent in enabled_agents {
                 let _ = set_workflow_agent_enabled(
                     &self.paths,
                     &def,
                     reg_entry,
                     &mut self.ledger.managed_workflows,
-                    backend,
                     retention,
                     agent,
                     true,
@@ -4202,28 +4190,6 @@ impl PreenAppView {
             ToastTone::Success,
             cx,
         );
-    }
-
-    pub(super) fn save_bridge_command_template_ui(&mut self, cx: &mut Context<Self>) {
-        let raw = self.bridge_template_input.read(cx).text();
-        self.config.routing.bridge_command_template =
-            (!raw.trim().is_empty()).then(|| raw.trim().to_string());
-        let loc = self.ui_prefs.locale;
-        match self.config.save(&self.paths) {
-            Ok(()) => {
-                self.show_toast_toned(
-                    loc.tr(
-                        "已保存外部编排桥命令模板",
-                        "Saved custom bridge command template",
-                    ),
-                    ToastTone::Success,
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.show_toast_toned(format!("{e:#}"), ToastTone::Error, cx);
-            }
-        }
     }
 
     pub(super) fn install_or_update_builtin_preen_skill_ui(
@@ -5781,6 +5747,32 @@ mod tests {
                 .map(|c| if c.is_ascii() { 1 } else { 2 })
                 .sum::<usize>()
                 <= 37
+        );
+
+        let mixed = ellipsize_single_line("阶段 A\n完成  spec_doc 设计\n并输出需求文档", 24);
+        assert!(!mixed.contains('\n'));
+        assert!(!mixed.contains("  "));
+        assert!(mixed.ends_with('…'));
+        assert!(
+            mixed
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+                <= 25
+        );
+
+        let model = ellipsize_single_line(
+            "claude-3-7-sonnet-20250219-thinking-extended-context-window-preview",
+            32,
+        );
+        assert!(model.ends_with('…'));
+        assert!(model.chars().count() <= 32);
+        assert!(
+            model
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+                <= 33
         );
     }
 }

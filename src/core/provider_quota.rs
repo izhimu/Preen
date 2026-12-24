@@ -248,90 +248,16 @@ pub struct RoutingRoleConfig {
     pub candidates: Vec<RoleCandidateRule>,
 }
 
-/// Pluggable execution backend decoupling Preen's workflow state machine from external orchestrators.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WorkflowBackendKind {
-    /// Preen built-in headless CLI runner (`omp -p`, `codex exec`, `agy -p`, `claude -p`, `opencode run`).
-    #[default]
-    DirectCli,
-    /// Pure host-native compiled workflow file (e.g. Claude/OMP `.js` or Kiro `.workflow.yaml`).
-    HostNative,
-    /// Pluggable external orchestrator bridge command template (e.g. Orca or custom tmux runner).
-    CustomBridge,
-}
-
-impl WorkflowBackendKind {
-    pub const ALL: [Self; 3] = [Self::DirectCli, Self::HostNative, Self::CustomBridge];
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::DirectCli => 0,
-            Self::HostNative => 1,
-            Self::CustomBridge => 2,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DirectCli => "direct-cli",
-            Self::HostNative => "host-native",
-            Self::CustomBridge => "custom-bridge",
-        }
-    }
-
-    pub const fn label_localized(self, lang: Language) -> &'static str {
-        match self {
-            Self::DirectCli => lang.tr("内置 CLI 直调", "Built-in Direct CLI"),
-            Self::HostNative => lang.tr("单宿主原生脚本", "Host-Native Script"),
-            Self::CustomBridge => lang.tr("外部编排桥接", "External Bridge"),
-        }
-    }
-}
-
-impl FromStr for WorkflowBackendKind {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "direct" | "direct-cli" | "direct_cli" | "cli" => Ok(Self::DirectCli),
-            "native" | "host-native" | "host_native" => Ok(Self::HostNative),
-            "bridge" | "custom-bridge" | "custom_bridge" | "orca" => Ok(Self::CustomBridge),
-            other => {
-                bail!("不支持的执行后端 `{other}`（可选：direct-cli, host-native, custom-bridge）")
-            }
-        }
-    }
-}
-
 /// Top-level `[routing]` policy section inside `preen.toml`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RoutingPolicyConfig {
-    #[serde(default)]
-    pub backend: WorkflowBackendKind,
-    /// Optional command template when `backend = "custom-bridge"`, supporting `{agent}`, `{model}`,
-    /// `{prompt_file}`, `{cwd}`, and `{worktree}` placeholders (e.g. Orca or custom script).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge_command_template: Option<String>,
     #[serde(default)]
     pub roles: BTreeMap<String, RoutingRoleConfig>,
 }
 
-impl Default for RoutingPolicyConfig {
-    fn default() -> Self {
-        Self {
-            backend: WorkflowBackendKind::DirectCli,
-            bridge_command_template: None,
-            roles: BTreeMap::new(),
-        }
-    }
-}
-
 impl RoutingPolicyConfig {
     pub fn is_empty(&self) -> bool {
-        self.backend == WorkflowBackendKind::DirectCli
-            && self.bridge_command_template.is_none()
-            && self.roles.is_empty()
+        self.roles.is_empty()
     }
 }
 
@@ -748,7 +674,9 @@ pub struct ResolvedRoute {
     pub model: Option<String>,
     pub effective_score: i32,
     pub fallback_used: bool,
-    pub backend: WorkflowBackendKind,
+    /// Selected only because every healthier candidate was unavailable; hosts should not retry-spin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cooled: bool,
     pub reason: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped_candidates: Vec<String>,
@@ -900,7 +828,7 @@ pub fn resolve_role_route(
                         model: cand.model.clone(),
                         effective_score: score,
                         fallback_used: idx > 0 || !skipped.is_empty(),
-                        backend: routing.backend,
+                        cooled: false,
                         reason: format!("命中角色候选 #{}（{}）", idx + 1, health_note),
                         skipped_candidates: skipped.clone(),
                     };
@@ -971,7 +899,7 @@ pub fn resolve_role_route(
                     model: Some(model_id.clone()),
                     effective_score: score,
                     fallback_used: !skipped.is_empty(),
-                    backend: routing.backend,
+                    cooled: false,
                     reason: format!(
                         "模型池动态匹配（基准权重 {}，{}）",
                         mcfg.priority, health_note
@@ -1034,7 +962,7 @@ pub fn resolve_role_route(
                     model: None,
                     effective_score: if allow_cooled { 1 } else { 10 },
                     fallback_used: true,
-                    backend: routing.backend,
+                    cooled: allow_cooled && is_cli_actively_cooled(fallback_cli),
                     reason: "本机已安装 CLI 兜底匹配（尚未配置可用角色候选或全部处于冷却）".into(),
                     skipped_candidates: skipped,
                 });
@@ -1082,7 +1010,18 @@ impl ProvidersBundleToml {
     /// Parses and validates a TOML bundle of providers, models, and optional routing roles.
     pub fn parse_and_validate(raw: &str) -> Result<Self> {
         let bundle: Self = toml::from_str(raw).context("解析供应商与模型配置 TOML 失败")?;
-        if bundle.providers.is_empty() && bundle.models.is_empty() && bundle.routing.is_empty() {
+        let legacy_routing = toml::from_str::<toml::Value>(raw)
+            .ok()
+            .and_then(|value| value.get("routing").cloned())
+            .and_then(|routing| routing.as_table().cloned())
+            .is_some_and(|routing| {
+                routing.contains_key("backend") || routing.contains_key("bridge_command_template")
+            });
+        if bundle.providers.is_empty()
+            && bundle.models.is_empty()
+            && bundle.routing.is_empty()
+            && !legacy_routing
+        {
             bail!("导入的 TOML 文件中未包含任何 [providers]、[models] 或 [routing] 配置项");
         }
         for pid in bundle.providers.keys() {
@@ -1362,15 +1301,7 @@ mod tests {
                 },
             ),
         ]);
-        (
-            providers,
-            models,
-            RoutingPolicyConfig {
-                backend: WorkflowBackendKind::DirectCli,
-                bridge_command_template: None,
-                roles,
-            },
-        )
+        (providers, models, RoutingPolicyConfig { roles })
     }
 
     #[test]
@@ -1436,6 +1367,37 @@ mod tests {
     }
 
     #[test]
+    fn cooled_last_resort_route_is_explicitly_marked() {
+        let (providers, models, mut routing) = sample_routing_fixture();
+        routing.roles.clear();
+        let inv = mock_inventory(&[ManagedAgentId::Omp]);
+        let now = Utc::now();
+        let mut quota = QuotaLedger::default();
+        for provider in providers.keys() {
+            quota
+                .set_provider_cooldown(
+                    provider,
+                    ChronoDuration::minutes(30),
+                    Some("429".into()),
+                    now,
+                )
+                .unwrap();
+        }
+        let route = resolve_role_route(
+            "unconfigured",
+            &providers,
+            &models,
+            &routing,
+            &quota,
+            &inv,
+            now,
+        )
+        .unwrap();
+        assert_eq!(route.agent, ManagedAgentId::Omp);
+        assert!(route.cooled);
+    }
+
+    #[test]
     fn compact_duration_parser_handles_multi_unit_strings() {
         assert_eq!(
             parse_compact_duration("45m").unwrap().num_seconds(),
@@ -1445,6 +1407,27 @@ mod tests {
         assert_eq!(parse_compact_duration("90s").unwrap().num_seconds(), 90);
         assert!(parse_compact_duration("0m").is_err());
         assert!(parse_compact_duration("abc").is_err());
+    }
+
+    #[test]
+    fn providers_bundle_accepts_legacy_execution_fields() {
+        let parsed = ProvidersBundleToml::parse_and_validate(
+            r#"
+[routing]
+backend = "custom-bridge"
+bridge_command_template = "host --prompt {prompt_file}"
+
+[routing.roles.code]
+description = "Code"
+"#,
+        )
+        .unwrap();
+        assert!(parsed.routing.roles.contains_key("code"));
+        let backend_only = ProvidersBundleToml::parse_and_validate(
+            "[routing]\nbackend = \"direct-cli\"\nbridge_command_template = \"host {prompt_file}\"\n",
+        )
+        .unwrap();
+        assert!(backend_only.routing.roles.is_empty());
     }
 
     #[test]

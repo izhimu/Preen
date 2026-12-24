@@ -1,6 +1,6 @@
 [package]
 name = "preen"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.92"
 description = "Local AI Skills, MCP servers, 21-Agent lifecycle, live Provider quotas, and deterministic Stage DAG workflow manager across 16 coding clients"

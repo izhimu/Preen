@@ -12,11 +12,11 @@ preen flow enable <workflow-id> --agent detected --json
 preen flow disable <workflow-id> --agent <agent-csv> --json
 preen flow remove <workflow-id> --json
 
-# 在目标工作区启动、查询、无头执行与推进工作流实例（状态位于 <cwd>/.preen/flow/<slug>/state.json）
-preen flow start <workflow-id> --slug <short-kebab-slug> --task "<任务描述>" [--cwd <repo-dir>] --json
-preen flow status <slug> [--cwd <repo-dir>] --json
-preen flow step-run <slug> [--cwd <repo-dir>] --json
-preen flow next <slug> [--cwd <repo-dir>] --json
+# 在状态工作区启动、查询、生成提示词与推进实例；宿主自行执行 Agent
+preen flow start <workflow-id> --slug <short-kebab-slug> --task "<任务描述>" [--cwd <repo-dir>] [--artifact-dir <host-worktree>] --json
+preen flow status <slug> [--cwd <repo-dir>] [--artifact-dir <host-worktree>] [--write-prompt] --json
+preen flow prompt <slug> [--cwd <repo-dir>] [--artifact-dir <host-worktree>] [--write] --json
+preen flow next <slug> [--cwd <repo-dir>] [--artifact-dir <host-worktree>] [--skip-checks] --json
 ```
 
 ## 2. 通过结构化 JSON / TOML 创建或更新 DAG 工作流（`flow set`）
@@ -49,7 +49,6 @@ cat <<'EOF' | preen flow set --stdin --agent detected --json
       "instruction": "与用户确认边界与验收标准后写入 .preen/flow/{{slug}}/01-design.md",
       "inputs": [".preen/flow/{{slug}}/00-triage.md"],
       "outputs": [".preen/flow/{{slug}}/01-design.md"],
-      "require_approval": true,
       "transitions": [
         {
           "match_file": ".preen/flow/{{slug}}/00-triage.md",
@@ -94,7 +93,15 @@ cat <<'EOF' | preen flow set --stdin --agent detected --json
 EOF
 ```
 
-## 3. 状态机推进红线
+## 3. 纯旁路执行协议与状态机推进红线
 
-- `status == "blocked_gate"`：阅读 `blocker` 字段，补齐缺失的 `expected_outputs`、恢复被误改的上游锁定契约文件，或修复导致 `check_command` 失败并触发 `on_fail_goto` 打回的缺陷。
-- `status == "awaiting_approval"`：向用户展示当前阶段产物并停下等待人类在独立交互式终端执行 `preen flow approve <slug>` 或在 Preen 桌面端点击「批准当前阶段」；**CLI 内置非 AI 子进程与交互式 TTY 校验，严禁 AI 尝试代签审批**。
+- Preen 只管理工作流定义、路由、提示词、状态和确定性门禁，**不会启动 AI Agent 子进程，也不会创建终端或 Git worktree**。
+- `execution_mode == "host-interactive"`：当前宿主会话直接执行并写入 `expected_outputs`。
+- `execution_mode == "external-dispatch"`：宿主按 `resolved_route` 自行委派并读取 `prompt_file`；缺失时运行 `preen flow prompt <slug> --write --json`。输入不存在或为空时明确报错，不生成残缺提示词。
+- `--artifact-dir` 指向宿主创建的外部 worktree；`state.json`、`.state.lock` 和 `prompt-<stage>.md` 始终留在 `--cwd/.preen/flow/<slug>/`，所有输入、输出、分支和检查命令均相对于产物目录。
+- `worktree_isolation = true` 只是交给宿主的隔离请求。宿主必须在后续命令中重复传入同一个 `--artifact-dir`。
+- 遇到 HTTP 429 时执行 `preen quota cooldown --model <id> --for 30m --json`（或 `--provider <id>`），重新查询状态；`resolved_route.cooled == true` 表示选中了冷却兜底，禁止重试自旋。
+- `next --skip-checks` 只跳过 `check_command`，供已由外部 CI/宿主完成验证的流程；输入、输出与 SHA-256 门禁仍然执行，并在 `state.json` 的 `checks_skipped_stages` 与 dispatch 中留下显式审计记录。
+- `check_command` 是具有产物目录写权限的可信本地确定性命令，不是安全沙箱；引入前必须审查。命令结束后 Preen 会再次验证输出存在且 SHA-256 未变化。
+- `status == "blocked_gate"`：阅读 `blocker`，补齐缺失的 `expected_outputs`、恢复被误改的上游锁定契约文件，或修复导致 `check_command` 失败的缺陷。`route_error` 单独报告选路失败。
+- 打回通知位于 `status_reason`，当前阶段可继续执行；`.attempt-N` 同时归档旧产物和旧提示词。

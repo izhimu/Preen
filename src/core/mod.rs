@@ -5,6 +5,10 @@
 pub mod agent_lifecycle;
 pub mod agent_manager;
 pub mod apply;
+pub mod flow_compile;
+pub mod flow_context;
+pub mod flow_snapshot;
+pub mod flow_tasks;
 pub mod mcp_probe;
 pub mod model;
 pub mod provider_quota;

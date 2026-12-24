@@ -174,7 +174,7 @@ pub enum Commands {
     #[command(visible_alias = "workflow")]
     Flow {
         #[command(subcommand)]
-        action: flow_cmd::FlowCommands,
+        action: Box<flow_cmd::FlowCommands>,
     },
     /// 检查 GitHub Releases 最新版本或执行应用内升级
     Update {
@@ -517,7 +517,7 @@ fn command_holds_immediate_registry_lock(cmd: &Commands) -> bool {
             flow_cmd::RouteCommands::List | flow_cmd::RouteCommands::Pick { .. }
         ),
         Commands::Flow { action } => matches!(
-            action,
+            action.as_ref(),
             flow_cmd::FlowCommands::Set { .. }
                 | flow_cmd::FlowCommands::Enable { .. }
                 | flow_cmd::FlowCommands::Disable { .. }
@@ -1435,7 +1435,7 @@ fn execute_command(cmd: Commands, as_json: bool) -> Result<()> {
         Commands::Route { action } => {
             flow_cmd::run_route_command(as_json, &paths, &mut config, action)?;
         }
-        Commands::Flow { action } => match action {
+        Commands::Flow { action } => match *action {
             flow_cmd::FlowCommands::Enable { id, agent } => {
                 flow_cmd::toggle_flow_clients_cli(
                     as_json,

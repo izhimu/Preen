@@ -42,6 +42,7 @@ preen route remove-role <role-id> --json
 preen route add-candidate <role-id> --agent codex [--model <model-id>] [--provider <provider-id>] --json
 preen route remove-candidate <role-id> --index <1-based> --json
 preen route pick --role <role-id> --json
-preen route backend <direct-cli|host-native|custom-bridge> [--template "<cmd>"] --json
 preen route sync-skill --json
 ```
+
+`ResolvedRoute.cooled` 仅在 `true` 时序列化，`false` 时省略。`true` 表示最后兜底只能选中仍在冷却的目标，宿主不得重试自旋；普通降级候选仍省略该字段。阶段使用 `pinned_agent` / `pinned_model` 时，冷却同时检查固定模型及其在 `models` 中登记的自有供应商，并在路由结果的 `provider` 中返回该供应商。

@@ -380,6 +380,30 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn loads_legacy_execution_fields_without_exposing_runtime_backend() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = PreenPaths::for_root(tmp.path());
+        paths.ensure_base_dirs().unwrap();
+        fs::write(
+            paths.preen_toml_path(),
+            r#"
+version = 1
+[routing]
+backend = "direct-cli"
+bridge_command_template = "legacy --prompt {prompt_file}"
+[routing.roles.code]
+description = "Code"
+"#,
+        )
+        .unwrap();
+        let cfg = PreenConfig::load_or_default(&paths).unwrap();
+        assert!(cfg.routing.roles.contains_key("code"));
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(!saved.contains("backend"));
+        assert!(!saved.contains("bridge_command_template"));
+    }
+
+    #[test]
     fn loads_legacy_v1_preen_toml_and_roundtrips_skill_sources() {
         let tmp = TempDir::new().expect("tempdir");
         let paths = PreenPaths::for_root(tmp.path());

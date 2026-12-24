@@ -160,7 +160,9 @@ impl Installation {
             .as_file()
             .set_permissions(Permissions::from_mode(mode))?;
         executable.as_file().sync_all()?;
-        let executable = executable.into_temp_path();
+        // 显式关闭可写文件句柄后再启动验证，避免自身句柄或并行 fork 继承导致 ETXTBSY。
+        let (file, executable) = executable.into_parts();
+        drop(file);
         verify_version(executable.as_ref(), &release.version.to_string())?;
         self.check_identity()?;
         let mut backup_name = self.path.file_name().context("缺少安装文件名")?.to_owned();

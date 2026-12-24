@@ -4,17 +4,19 @@
 //! - Right workbench in **Pipelines** mode:
 //!   1. Structured Stage Swimlane Pipeline Builder (`Triage -> Interactive Discuss -> Spec Doc ->
 //!      Code Dev -> Test Verify Loop -> Delivery`) showing each stage's live resolved `(Agent, Model)`
-//!      badge, artifact/approval/test gates, inline reorder (`↑`/`↓`), role cycling, approval/worktree
+//!      badge, artifact/test gates, inline reorder (`↑`/`↓`), role cycling, worktree
 //!      gate toggles, and 1-click TOML source preview / import & export.
-//!   2. Pluggable Execution Backend & Cross-Agent Transpiler Matrix (`DirectCli` vs `HostNative` vs
-//!      `CustomBridge` e.g. Orca preset, plus 2-column instant toggle matrix compiling native `.js`,
-//!      `.toml`, `.md`, and manual-invoke `SKILL.md` triggers across detected AI clients).
+//!   2. Sidecar Protocol Cross-Agent Trigger Matrix compiling `.toml`, `.md`, and manual-invoke
+//!      `SKILL.md` triggers. Hosts execute agents and own worktrees; Preen owns state and gates.
 //! - Right workbench in **Role Routing** mode:
 //!   Live deterministic winner banner (`preen route pick`), intent match tags, ordered fallback
 //!   candidate ladder with up/down priority reordering, and 1-click sync of `~/.agents/skills/preen-routing-policy/SKILL.md`.
 
 use chrono::Utc;
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, SharedString, div, prelude::*};
+use gpui::{
+    AnyElement, AnyView, App, ClipboardItem, Context, FontWeight, Render, SharedString, Window,
+    div, prelude::*,
+};
 use perch_ui::{
     Color, IconName, ThemePalette,
     components::{
@@ -22,17 +24,17 @@ use perch_ui::{
         segmented_pill_group, status_dot, surface_card,
     },
     icons::svg_icon,
+    motion::with_focus_visible,
     ui_length,
 };
 
 use crate::{
     core::{
         model::AgentId,
-        provider_quota::{RoutingRoleConfig, WorkflowBackendKind, resolve_role_route},
+        provider_quota::{RoutingRoleConfig, resolve_role_route},
         registry::with_locked_registry_and_ledger,
         workflow::{
-            FlowRunStatus, WorkflowDefinition, WorkflowStageKind, approve_current_stage_checked,
-            list_active_flow_runs, save_workflow_definition, scan_workflows_store,
+            WorkflowDefinition, WorkflowStageKind, save_workflow_definition, scan_workflows_store,
             set_workflow_agent_enabled, sync_global_routing_policy_skill,
             workflow_target_format_label,
         },
@@ -111,14 +113,12 @@ impl PreenAppView {
         let paths = self.paths.clone();
         match with_locked_registry_and_ledger(&paths, |cfg, led| {
             let retention = cfg.settings.backup_retention;
-            let backend = cfg.routing.backend;
             let reg_entry = cfg.workflows.entry(workflow_id.to_string()).or_default();
             set_workflow_agent_enabled(
                 &paths,
                 &def,
                 reg_entry,
                 &mut led.managed_workflows,
-                backend,
                 retention,
                 agent,
                 enabled,
@@ -180,7 +180,6 @@ impl PreenAppView {
         if let Ok((cnt, fresh_cfg, fresh_ledger)) =
             with_locked_registry_and_ledger(&paths, |cfg, led| {
                 let retention = cfg.settings.backup_retention;
-                let backend = cfg.routing.backend;
                 let reg_entry = cfg.workflows.entry(workflow_id.to_string()).or_default();
                 let mut count = 0usize;
                 for agent in detected {
@@ -189,7 +188,6 @@ impl PreenAppView {
                         &def,
                         reg_entry,
                         &mut led.managed_workflows,
-                        backend,
                         retention,
                         agent,
                         true,
@@ -242,14 +240,12 @@ impl PreenAppView {
         if let Some(reg_entry) = self.config.workflows.get_mut(workflow_id) {
             let enabled_agents: Vec<AgentId> = reg_entry.agents.iter().copied().collect();
             let retention = self.config.settings.backup_retention;
-            let backend = self.config.routing.backend;
             for agent in enabled_agents {
                 let _ = set_workflow_agent_enabled(
                     &self.paths,
                     &def,
                     reg_entry,
                     &mut self.ledger.managed_workflows,
-                    backend,
                     retention,
                     agent,
                     true,
@@ -315,25 +311,6 @@ impl PreenAppView {
             let _ = sync_global_routing_policy_skill(&self.paths, &self.config.routing);
             cx.notify();
         }
-    }
-
-    fn set_workflow_backend_ui(&mut self, backend: WorkflowBackendKind, cx: &mut Context<Self>) {
-        self.config.routing.backend = backend;
-        let _ = self.config.save(&self.paths);
-        let loc = self.ui_prefs.locale;
-        self.show_toast_toned(
-            match loc {
-                UiLocale::ZhCn => {
-                    format!("已切换工作流执行后端为：{}", backend.label_localized(loc))
-                }
-                UiLocale::EnUs => format!(
-                    "Switched workflow backend to: {}",
-                    backend.label_localized(loc)
-                ),
-            },
-            ToastTone::Success,
-            cx,
-        );
     }
 
     pub(super) fn render_workflows_view(
@@ -962,6 +939,8 @@ impl PreenAppView {
                     .tr("当前宿主交互窗口", "Host Interactive Chat")
                     .to_string(),
             };
+            let role_btn_hover_bg = p.hover;
+            let role_btn_press_bg = p.hover.mix(p.border_strong, 0.28);
 
             let mut gate_badges: Vec<AnyElement> = Vec::new();
             if !st.outputs.is_empty() {
@@ -975,40 +954,274 @@ impl PreenAppView {
                         .text_size(ui_length(10.5))
                         .text_color(p.text.to_hsla())
                         .child(format!("📄 {}", st.outputs.join(", ")))
+                        .min_w_0()
+                        .max_w_full()
+                        .truncate()
                         .into_any_element(),
                 );
             }
-            if let Some(ref cmd) = st.check_command {
-                let loop_hint = match &st.on_fail_goto {
-                    Some(back) => format!("🧪 `{cmd}` (失败回跳 `{back}` ≤{}次)", st.max_retries),
-                    None => format!("🧪 `{cmd}`"),
-                };
-                gate_badges.push(
-                    div()
-                        .px(ui_length(6.5))
-                        .py(ui_length(2.0))
-                        .rounded(ui_length(4.5))
-                        .bg(p.secondary)
-                        .text_size(ui_length(10.5))
-                        .text_color(p.warning.to_hsla())
-                        .child(loop_hint)
-                        .into_any_element(),
-                );
+            let mut check_panel: Option<AnyElement> = None;
+            if let Some(cmd) = &st.check_command
+                && !cmd.trim().is_empty()
+            {
+                let trimmed = cmd.trim();
+                let retry_hint = check_retry_hint(st.on_fail_goto.as_deref(), st.max_retries, loc);
+                if !is_long_check_command(trimmed) {
+                    gate_badges.push(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .px(ui_length(6.5))
+                            .py(ui_length(2.0))
+                            .rounded(ui_length(4.5))
+                            .bg(p.warning.alpha(0.10))
+                            .border_1()
+                            .border_color(p.warning.alpha(0.28).to_hsla())
+                            .flex()
+                            .items_center()
+                            .gap(ui_length(4.5))
+                            .child(svg_icon(IconName::Code, 11.5, p.warning).flex_none())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family("monospace")
+                                    .text_size(ui_length(10.5))
+                                    .text_color(p.warning.to_hsla())
+                                    .child(trimmed.to_string()),
+                            )
+                            .into_any_element(),
+                    );
+                    if let Some(hint) = retry_hint {
+                        gate_badges.push(
+                            div()
+                                .flex_none()
+                                .px(ui_length(6.0))
+                                .py(ui_length(2.0))
+                                .rounded(ui_length(4.5))
+                                .bg(p.secondary)
+                                .text_size(ui_length(10.5))
+                                .text_color(p.muted.to_hsla())
+                                .child(hint)
+                                .into_any_element(),
+                        );
+                    }
+                } else {
+                    let check_key = format!("{}:{}", wf.id, st.id);
+                    let is_expanded = self.runtime.expanded_workflow_checks.contains(&check_key);
+                    let line_count = trimmed.lines().count();
+                    let char_count = trimmed.chars().count();
+                    let summary = summarize_check_command(trimmed, 80);
+                    let meta_label = if line_count > 1 {
+                        match loc {
+                            UiLocale::ZhCn => format!("校验脚本 · {line_count} 行"),
+                            UiLocale::EnUs => format!("Check Script · {line_count} lines"),
+                        }
+                    } else {
+                        match loc {
+                            UiLocale::ZhCn => format!("校验命令 · {char_count} 字符"),
+                            UiLocale::EnUs => format!("Check Command · {char_count} chars"),
+                        }
+                    };
+                    let check_key_hdr = check_key.clone();
+                    let check_key_btn = check_key;
+                    let cmd_for_copy = cmd.clone();
+                    let cmd_body = cmd.clone();
+                    let wf_id_chk = wf.id.clone();
+
+                    check_panel = Some(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .rounded(ui_length(8.0))
+                            .border_1()
+                            .border_color(p.border_subtle.to_hsla())
+                            .bg(p.console_bg)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(ui_length(8.0))
+                                    .py(ui_length(3.5))
+                                    .bg(p.secondary.alpha(0.55))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(ui_length(8.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "stg-check-hdr-{wf_id_chk}-{idx}"
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(ui_length(6.5))
+                                            .overflow_hidden()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this
+                                                    .runtime
+                                                    .expanded_workflow_checks
+                                                    .remove(&check_key_hdr)
+                                                {
+                                                    this.runtime
+                                                        .expanded_workflow_checks
+                                                        .insert(check_key_hdr.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg_icon(IconName::Code, 12.0, p.warning)
+                                                    .flex_none(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(ui_length(5.5))
+                                                    .py(ui_length(1.5))
+                                                    .rounded(ui_length(4.0))
+                                                    .bg(p.warning.alpha(0.12))
+                                                    .text_size(ui_length(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.warning.to_hsla())
+                                                    .child(meta_label),
+                                            )
+                                            .when_some(retry_hint, |row, hint| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(ui_length(5.5))
+                                                        .py(ui_length(1.5))
+                                                        .rounded(ui_length(4.0))
+                                                        .bg(p.secondary)
+                                                        .text_size(ui_length(10.5))
+                                                        .text_color(p.muted.to_hsla())
+                                                        .child(hint),
+                                                )
+                                            })
+                                            .when(!is_expanded, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family("monospace")
+                                                        .text_size(ui_length(10.8))
+                                                        .text_color(p.muted.to_hsla())
+                                                        .child(summary),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(ui_length(2.0))
+                                            .child(button(
+                                                SharedString::from(format!(
+                                                    "stg-check-copy-{wf_id_chk}-{idx}"
+                                                )),
+                                                p,
+                                                loc.tr("复制", "Copy"),
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Small,
+                                                Some(IconName::Copy),
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            cmd_for_copy.clone(),
+                                                        ),
+                                                    );
+                                                    let msg = this.ui_prefs.locale.tr(
+                                                        "已复制校验命令",
+                                                        "Copied check command",
+                                                    );
+                                                    this.show_toast_toned(msg, ToastTone::Info, cx);
+                                                }),
+                                            ))
+                                            .child(button(
+                                                SharedString::from(format!(
+                                                    "stg-check-toggle-{wf_id_chk}-{idx}"
+                                                )),
+                                                p,
+                                                if is_expanded {
+                                                    loc.tr("收起", "Collapse")
+                                                } else {
+                                                    loc.tr("展开", "Expand")
+                                                },
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Small,
+                                                Some(if is_expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                }),
+                                                false,
+                                                false,
+                                                None,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if !this
+                                                        .runtime
+                                                        .expanded_workflow_checks
+                                                        .remove(&check_key_btn)
+                                                    {
+                                                        this.runtime
+                                                            .expanded_workflow_checks
+                                                            .insert(check_key_btn.clone());
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            .when(is_expanded, |panel| {
+                                panel.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "stg-check-scroll-{wf_id_chk}-{idx}"
+                                        )))
+                                        .w_full()
+                                        .min_w_0()
+                                        .max_h(ui_length(260.0))
+                                        .overflow_y_scroll()
+                                        .border_t_1()
+                                        .border_color(p.border_subtle.to_hsla())
+                                        .p(ui_length(10.0))
+                                        .font_family("monospace")
+                                        .text_size(ui_length(11.0))
+                                        .line_height(ui_length(17.5))
+                                        .text_color(p.text.alpha(0.90).to_hsla())
+                                        .whitespace_normal()
+                                        .child(cmd_body),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
             }
 
             let wf_id_role = wf.id.clone();
-            let wf_id_appr = wf.id.clone();
             let wf_id_wt = wf.id.clone();
             let wf_id_up = wf.id.clone();
             let wf_id_dn = wf.id.clone();
             let wf_id_edit_stg = wf.id.clone();
             let wf_id_del_stg = wf.id.clone();
-            let appr_on = st.require_approval;
             let wt_on = st.worktree_isolation;
 
             stage_cards.push(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(ui_length(13.0))
                     .rounded(ui_length(10.0))
                     .bg(p.panel)
@@ -1020,17 +1233,18 @@ impl PreenAppView {
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(ui_length(10.0))
+                            .flex_col()
+                            .gap(ui_length(6.0))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(ui_length(8.0))
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .w(ui_length(22.0))
@@ -1048,6 +1262,9 @@ impl PreenAppView {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(ui_length(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.text.to_hsla())
@@ -1055,6 +1272,9 @@ impl PreenAppView {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
+                                            .max_w_full()
+                                            .truncate()
                                             .px(ui_length(6.0))
                                             .py(ui_length(1.5))
                                             .rounded(ui_length(4.5))
@@ -1066,24 +1286,73 @@ impl PreenAppView {
                             )
                             .child(
                                 div()
-                                    .flex_none()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(ui_length(5.0))
-                                    .child(button(
-                                        SharedString::from(format!("stg-role-btn-{}-{idx}", wf.id)),
-                                        p,
-                                        route_badge,
-                                        ButtonVariant::Outline,
-                                        ButtonSize::Small,
-                                        Some(IconName::Flow),
-                                        false,
-                                        false,
-                                        None,
-                                        cx.listener(move |this, _, _, cx| {
+                                    .child({
+                                        let on_click = cx.listener(move |this, _, _, cx| {
                                             this.cycle_stage_role_ui(&wf_id_role, idx, cx);
-                                        }),
-                                    ))
+                                        });
+                                        let tooltip = role_route_tooltip(&route_badge, p);
+                                        let role_btn_id = SharedString::from(format!(
+                                            "stg-role-btn-{}-{idx}",
+                                            wf.id
+                                        ));
+                                        let border_color =
+                                            p.border_strong.mix(p.border, 0.45).to_hsla();
+                                        let focus_ring = p.accent;
+                                        let icon_color = p.text;
+                                        let text_color = p.text.to_hsla();
+                                        let bg = p.surface;
+                                        let radius = ui_length(p.radius_sm + 1.0);
+                                        with_focus_visible(move |show_focus| {
+                                            div()
+                                                .id(role_btn_id)
+                                                .tab_index(0)
+                                                .max_w_full()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .h(ui_length(30.0))
+                                                .px(ui_length(11.0))
+                                                .gap(ui_length(6.5))
+                                                .rounded(radius)
+                                                .border_1()
+                                                .border_color(border_color)
+                                                .bg(bg)
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .when(show_focus, |d| {
+                                                    d.focus(move |style| {
+                                                        style
+                                                            .border_1()
+                                                            .border_color(focus_ring.to_hsla())
+                                                    })
+                                                })
+                                                .hover(move |s| s.bg(role_btn_hover_bg))
+                                                .active(move |s| s.bg(role_btn_press_bg))
+                                                .tooltip(tooltip)
+                                                .on_click(on_click)
+                                                .child(
+                                                    svg_icon(IconName::Flow, 13.5, icon_color)
+                                                        .flex_none(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(ui_length(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(text_color)
+                                                        .child(route_badge.clone()),
+                                                )
+                                                .into_any_element()
+                                        })
+                                    })
                                     .when(idx > 0, |r| {
                                         r.child(button(
                                             SharedString::from(format!("stg-up-{}-{idx}", wf.id)),
@@ -1178,76 +1447,53 @@ impl PreenAppView {
                             .child(st.instruction.clone()),
                     )
                     .child(
-                        div()
-                            .pl(ui_length(30.0))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(ui_length(6.0))
-                            .children(gate_badges)
-                            .child(button(
-                                SharedString::from(format!("stg-appr-{}-{idx}", wf.id)),
-                                p,
-                                if appr_on {
-                                    loc.tr("🔒 需人工确认", "🔒 Human Gate")
-                                } else {
-                                    loc.tr("自动放行", "Auto-Pass")
-                                },
-                                if appr_on {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Outline
-                                },
-                                ButtonSize::Small,
-                                None,
-                                false,
-                                false,
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.mutate_selected_workflow_stage(
-                                        &wf_id_appr,
-                                        move |d| {
-                                            if let Some(s) = d.stages.get_mut(idx) {
-                                                s.require_approval = !appr_on;
-                                            }
+                        div().w_full().min_w_0().pl(ui_length(30.0)).child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(ui_length(6.0))
+                                .children(gate_badges)
+                                .when(st.kind == WorkflowStageKind::Task, |row| {
+                                    row.child(button(
+                                        SharedString::from(format!("stg-wt-{}-{idx}", wf.id)),
+                                        p,
+                                        if wt_on {
+                                            loc.tr("🌿 隔离 Worktree", "🌿 Worktree")
+                                        } else {
+                                            loc.tr("主工作区", "In-Place")
                                         },
-                                        cx,
-                                    );
+                                        if wt_on {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Outline
+                                        },
+                                        ButtonSize::Small,
+                                        None,
+                                        false,
+                                        false,
+                                        None,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_selected_workflow_stage(
+                                                &wf_id_wt,
+                                                move |d| {
+                                                    if let Some(s) = d.stages.get_mut(idx) {
+                                                        s.worktree_isolation = !wt_on;
+                                                    }
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    ))
                                 }),
-                            ))
-                            .when(st.kind == WorkflowStageKind::Task, |row| {
-                                row.child(button(
-                                    SharedString::from(format!("stg-wt-{}-{idx}", wf.id)),
-                                    p,
-                                    if wt_on {
-                                        loc.tr("🌿 隔离 Worktree", "🌿 Worktree")
-                                    } else {
-                                        loc.tr("主工作区", "In-Place")
-                                    },
-                                    if wt_on {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Outline
-                                    },
-                                    ButtonSize::Small,
-                                    None,
-                                    false,
-                                    false,
-                                    None,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.mutate_selected_workflow_stage(
-                                            &wf_id_wt,
-                                            move |d| {
-                                                if let Some(s) = d.stages.get_mut(idx) {
-                                                    s.worktree_isolation = !wt_on;
-                                                }
-                                            },
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            }),
+                        ),
                     )
+                    .when_some(check_panel, |card, panel| {
+                        card.child(div().w_full().min_w_0().pl(ui_length(30.0)).child(panel))
+                    })
                     .into_any_element(),
             );
         }
@@ -1457,6 +1703,7 @@ impl PreenAppView {
                 } else {
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(ui_length(8.0))
@@ -1465,25 +1712,7 @@ impl PreenAppView {
                 }),
         );
 
-        // Card 2: Pluggable Execution Backend & Cross-Agent Transpiler Matrix
-        let backend = self.config.routing.backend;
-        let backend_pills: Vec<AnyElement> = WorkflowBackendKind::ALL
-            .into_iter()
-            .map(|b| {
-                centered_segmented_pill_item(
-                    p,
-                    ("wf-backend-pill", b.index()),
-                    b.label_localized(loc),
-                    backend == b,
-                    8.0,
-                    5.0,
-                    12.0,
-                    cx.listener(move |this, _, _, cx| {
-                        this.set_workflow_backend_ui(b, cx);
-                    }),
-                )
-            })
-            .collect();
+        // Card 2: Sidecar Protocol Cross-Client Trigger Matrix
 
         let enabled_set = self
             .config
@@ -1508,7 +1737,7 @@ impl PreenAppView {
                 continue;
             }
             let is_on = enabled_set.contains(&agent);
-            let format_hint = workflow_target_format_label(agent, backend);
+            let format_hint = workflow_target_format_label(agent);
             let wf_id_toggle = wf.id.clone();
 
             client_tiles.push(
@@ -1558,8 +1787,8 @@ impl PreenAppView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text.to_hsla())
                                         .child(loc.tr(
-                                            "通用执行后端与跨客户端原生转换分发",
-                                            "Execution Backend & Cross-Client Transpiler",
+                                            "跨客户端 Sidecar Protocol 触发器分发",
+                                            "Sidecar Protocol Cross-Client Triggers",
                                         )),
                                 ),
                         )
@@ -1578,42 +1807,6 @@ impl PreenAppView {
                             }),
                         )),
                 )
-                .child(segmented_pill_group(
-                    p,
-                    "wf-backend-group",
-                    backend.index(),
-                    true,
-                    backend_pills,
-                ))
-                .when(backend == WorkflowBackendKind::CustomBridge, |col| {
-                    col.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(ui_length(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.bridge_template_input.clone()),
-                            )
-                            .child(button(
-                                "wf-save-bridge-tpl-btn",
-                                p,
-                                loc.tr("保存命令模板", "Save Template"),
-                                ButtonVariant::Outline,
-                                ButtonSize::Normal,
-                                Some(IconName::Check),
-                                false,
-                                false,
-                                None,
-                                cx.listener(|this, _, _, cx| {
-                                    this.save_bridge_command_template_ui(cx);
-                                }),
-                            )),
-                    )
-                })
                 .child(
                     div()
                         .w_full()
@@ -1624,144 +1817,6 @@ impl PreenAppView {
                 ),
         );
 
-        let extra_ws: Vec<std::path::PathBuf> = self.config.enabled_skill_source_paths(&self.paths);
-        let active_runs: Vec<_> = list_active_flow_runs(&self.paths, &extra_ws)
-            .into_iter()
-            .filter(|r| r.state.workflow_id == wf.id)
-            .collect();
-        let active_runs_card = (!active_runs.is_empty()).then(|| {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for run in active_runs {
-                let is_awaiting = run.state.status == FlowRunStatus::AwaitingApproval;
-                let ws_clone = run.workspace_dir.clone();
-                let slug_clone = run.state.slug.clone();
-                let wf_clone = wf.clone();
-                let stage_label = run
-                    .state
-                    .current_stage_id
-                    .clone()
-                    .unwrap_or_else(|| format!("#{}", run.state.current_stage_index + 1));
-                let status_badge = match run.state.status {
-                    FlowRunStatus::AwaitingApproval => {
-                        loc.tr("等待人工批准", "Awaiting Approval")
-                    }
-                    FlowRunStatus::BlockedGate => loc.tr("门禁阻断", "Blocked Gate"),
-                    FlowRunStatus::Running => loc.tr("执行中", "Running"),
-                    FlowRunStatus::Completed => loc.tr("已完成", "Completed"),
-                };
-                rows.push(
-                    div()
-                        .w_full()
-                        .p(ui_length(12.0))
-                        .rounded(ui_length(9.0))
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(if is_awaiting {
-                            p.accent.alpha(0.6).to_hsla()
-                        } else {
-                            p.border_subtle.to_hsla()
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(ui_length(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(ui_length(3.0))
-                                .child(
-                                    div()
-                                        .font_family("monospace")
-                                        .text_size(ui_length(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text.to_hsla())
-                                        .child(format!(
-                                            "{} · stage: {} [{}]",
-                                            run.state.slug, stage_label, status_badge
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(ui_length(12.0))
-                                        .text_color(p.muted.to_hsla())
-                                        .child(format!(
-                                            "{} — {}",
-                                            self.paths.shorten_home(&run.workspace_dir),
-                                            ellipsize_single_line(&run.state.task, 72)
-                                        )),
-                                ),
-                        )
-                        .when(is_awaiting, |d| {
-                            d.child(button(
-                                SharedString::from(format!("approve-flow-{}", run.state.slug)),
-                                p,
-                                loc.tr("批准当前阶段", "Approve Stage"),
-                                ButtonVariant::Primary,
-                                ButtonSize::Small,
-                                Some(IconName::Check),
-                                false,
-                                false,
-                                None,
-                                cx.listener(move |this, _, _, cx| {
-                                    let loc = this.ui_prefs.locale;
-                                    match approve_current_stage_checked(
-                                        &ws_clone,
-                                        &wf_clone,
-                                        &slug_clone,
-                                    ) {
-                                        Ok(_) => {
-                                            let msg = match loc {
-                                                UiLocale::ZhCn => format!(
-                                                    "已批准工作流实例 `{slug_clone}`，现在可在终端或会话中执行 `preen flow next {slug_clone}` 继续推进"
-                                                ),
-                                                UiLocale::EnUs => format!(
-                                                    "Approved workflow run `{slug_clone}`; run `preen flow next {slug_clone}` to advance"
-                                                ),
-                                            };
-                                            this.show_toast_toned(msg, ToastTone::Success, cx);
-                                            cx.notify();
-                                        }
-                                        Err(err) => {
-                                            this.show_toast_toned(
-                                                err.to_string(),
-                                                ToastTone::Error,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                }),
-                            ))
-                        })
-                        .into_any_element(),
-                );
-            }
-            surface_card(
-                p,
-                14.0,
-                p.accent.alpha(0.45),
-                div()
-                    .w_full()
-                    .p(ui_length(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(ui_length(10.0))
-                    .child(
-                        div()
-                            .text_size(ui_length(14.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text.to_hsla())
-                            .child(loc.tr(
-                                "活跃运行实例与人工审批门禁",
-                                "Active Workflow Runs & Human Approval Gate",
-                            )),
-                    )
-                    .children(rows),
-            )
-        });
-
         div()
             .w_full()
             .py(ui_length(22.0))
@@ -1769,7 +1824,6 @@ impl PreenAppView {
             .flex()
             .flex_col()
             .gap(ui_length(16.0))
-            .when_some(active_runs_card, |d, card| d.child(card))
             .child(pipeline_card)
             .child(compiler_card)
     }
@@ -2236,5 +2290,190 @@ impl PreenAppView {
             .gap(ui_length(16.0))
             .child(winner_card)
             .child(ladder_card)
+    }
+}
+
+struct RoleRouteTooltip {
+    text: SharedString,
+    bg: Color,
+    border: Color,
+    fg: Color,
+}
+
+impl Render for RoleRouteTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().pt(ui_length(10.0)).pl(ui_length(6.0)).child(
+            div()
+                .max_w(ui_length(320.0))
+                .px(ui_length(10.0))
+                .py(ui_length(5.0))
+                .rounded(ui_length(8.0))
+                .border_1()
+                .border_color(self.border.to_hsla())
+                .bg(self.bg)
+                .shadow_md()
+                .text_size(ui_length(11.5))
+                .text_color(self.fg.to_hsla())
+                .whitespace_normal()
+                .child(self.text.clone()),
+        )
+    }
+}
+
+fn role_route_tooltip(
+    text: &str,
+    p: &ThemePalette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = wrap_tooltip_text(text, 30).into();
+    let (bg, border, fg) = (p.tooltip, p.border_strong, p.tooltip_foreground);
+    move |_window, cx| {
+        let text = text.clone();
+        cx.new(move |_| RoleRouteTooltip {
+            text,
+            bg,
+            border,
+            fg,
+        })
+        .into()
+    }
+}
+
+fn wrap_tooltip_text(text: &str, max_units: usize) -> String {
+    let max_units = max_units.max(1);
+    let units_of = |s: &str| {
+        s.chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+    };
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for ch in paragraph.chars() {
+            let w = if ch.is_ascii() { 1 } else { 2 };
+            if units_of(&line) + w > max_units && !line.is_empty() {
+                if let Some(pos) = line.rfind(' ').filter(|&pos| pos > 0) {
+                    let tail = line[pos + 1..].to_owned();
+                    lines.push(line[..pos].to_owned());
+                    line = tail;
+                } else {
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            line.push(ch);
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn is_long_check_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    trimmed.lines().count() > 1 || trimmed.chars().count() > 80
+}
+
+fn summarize_check_command(cmd: &str, max_chars: usize) -> String {
+    let trimmed = cmd.trim();
+    let line_count = trimmed.lines().count();
+    let first_non_empty = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let normalized = first_non_empty
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let max_chars = max_chars.max(1);
+    let char_count = normalized.chars().count();
+    if char_count > max_chars {
+        let mut out: String = normalized.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    } else if line_count > 1 {
+        format!("{normalized} …")
+    } else {
+        normalized
+    }
+}
+
+fn check_retry_hint(on_fail_goto: Option<&str>, max_retries: u8, loc: UiLocale) -> Option<String> {
+    let target = on_fail_goto.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(match loc {
+        UiLocale::ZhCn => format!("失败回跳 {target} · ≤{max_retries}次"),
+        UiLocale::EnUs => format!("On fail → {target} · ≤{max_retries}x"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        check_retry_hint, is_long_check_command, summarize_check_command, wrap_tooltip_text,
+    };
+    use crate::gui::state::UiLocale;
+
+    #[test]
+    fn check_command_helpers_classify_and_summarize() {
+        assert!(!is_long_check_command(
+            "sh -n .preen/flow/{{slug}}/verify.sh"
+        ));
+        assert!(is_long_check_command("echo a\necho b"));
+        assert!(is_long_check_command(&"x".repeat(81)));
+        assert!(!is_long_check_command(&"x".repeat(80)));
+
+        let multi = "\n  cd   .preen/flow/{{slug}}   &&  bun -e 'ok(true)'\nconst a = 1;";
+        assert_eq!(
+            summarize_check_command(multi, 80),
+            "cd .preen/flow/{{slug}} && bun -e 'ok(true)' …"
+        );
+
+        let zh = "测试脚本长标题内容".repeat(5);
+        let zh_sum = summarize_check_command(&zh, 10);
+        assert_eq!(zh_sum.chars().count(), 11);
+        assert!(zh_sum.ends_with('…'));
+
+        assert_eq!(check_retry_hint(None, 2, UiLocale::ZhCn), None);
+        assert_eq!(check_retry_hint(Some("   "), 2, UiLocale::EnUs), None);
+        let zh_hint = check_retry_hint(Some("guide"), 2, UiLocale::ZhCn).unwrap();
+        assert_eq!(zh_hint, "失败回跳 guide · ≤2次");
+        assert!(!zh_hint.contains('`'));
+        let en_hint = check_retry_hint(Some("guide"), 3, UiLocale::EnUs).unwrap();
+        assert_eq!(en_hint, "On fail → guide · ≤3x");
+        assert!(!en_hint.contains('`'));
+    }
+
+    #[test]
+    fn wrap_tooltip_text_breaks_long_runs_and_keeps_short_text() {
+        let long_w = format!("role: {}", "W".repeat(80));
+        let wrapped = wrap_tooltip_text(&long_w, 30);
+        assert_eq!(
+            wrapped
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>(),
+            long_w
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        );
+        assert!(wrapped.lines().count() >= 3);
+        assert!(wrapped.lines().all(|l| {
+            l.chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+                <= 30
+        }));
+
+        let short = "role: frontend → Codex";
+        assert_eq!(wrap_tooltip_text(short, 30), short);
+
+        let zh = "前端角色路由约束说明".repeat(4);
+        let wrapped_zh = wrap_tooltip_text(&zh, 20);
+        assert_eq!(wrapped_zh.replace('\n', ""), zh);
+        assert!(wrapped_zh.lines().all(|l| {
+            l.chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+                <= 20
+        }));
     }
 }

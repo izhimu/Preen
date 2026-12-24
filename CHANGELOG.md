@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 - 2026-12-24
+
+- Added Sidecar workflow CLI commands and options (`flow prompt`, `flow compile`, `flow context`, `flow task`, `flow snapshot`, and `--artifact-dir` / `--write-prompt` / `--skip-checks`) so hosts execute agents while Preen manages routing, prompts, state, and deterministic gates.
+- Removed legacy execution backends (`direct-cli`, `host-native`, `custom-bridge`) and the built-in headless runner, together with `preen route backend`, `preen flow step-run`, `preen flow approve`, and the stage approval gate (`require_approval`).
+- Saving `preen.toml` now silently drops legacy `[routing]` fields `backend` and `bridge_command_template` (still accepted on load/import); re-saving workflows likewise drops `require_approval`, and route results replace `backend` with optional `cooled`.
+- **Migration**: remove backend/bridge settings and approval gates from workflow TOML, let the host spawn agents and manage terminals/worktrees, generate delegated prompts with `preen flow prompt --write` when needed, and pass the same `--artifact-dir` to every `start`/`status`/`prompt`/`next` call (use `--skip-checks` only after external CI verification, and handle `resolved_route.cooled == true` without retry loops).
+
 ## 0.1.1 - 2026-12-21
 
 - Adopted fullscreen-responsive logical viewport layout, dynamic pane sizing, adaptive card columns, and resizable Settings Workbench (`920×640` base up to `1280×860`).

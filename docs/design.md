@@ -34,7 +34,7 @@ Preen
 │   ├── agent_manager.rs            # 21 款 Agent 跨渠道二进制（PATH/bun/npm/fnm/brew/uv/winget）与存储扫描
 │   ├── agent_lifecycle.rs          # 渠道感知卸载与 SafeSlim / FullReset 软链安全清理
 │   ├── provider_quota.rs           # 供应商窗口模型、quota.json 文件锁 + 读时自动解锁、确定性角色路由器
-│   └── workflow.rs                 # Stage DAG 状态机（产物/测试/审批三道门禁）、Codex 版本自适应执行器与跨端转译器
+│   └── workflow.rs                 # Stage DAG 状态机（产物与命令校验门禁）、Codex 版本自适应执行器与跨端转译器
 ├── src/adapters/                   # 16 主流客户端无损适配器（Claude Code, Codex, Gemini CLI, OMP, Pi, Antigravity, Cursor,
 │                                   #   Windsurf, OpenCode, Cline, Roo Code, VS Code Copilot, Zed, Claude Desktop, Trae, Kiro）
 ├── src/secret/                     # ${env:VAR} 跨客户端占位符双向转译、探测展开与敏感凭据遮罩
@@ -81,8 +81,7 @@ Preen
 
 ### 4.2 确定性阶段门禁工作流与安全边界（`workflow`）
 
-- **项目级状态机（`.preen/flow/<slug>/state.json` + `.state.lock`）**：每次调用 `preen flow next <slug>` 依次强制执行三道确定性门禁：
+- **项目级状态机（`.preen/flow/<slug>/state.json` + `.state.lock`）**：每次调用 `preen flow next <slug>` 强制执行产物与命令校验门禁：
   1. **产物契约门禁**：所有声明的 `outputs` 必须位于工作区相对路径内（严禁 `..` 越界或未校验的 `{{task}}` 路径拼接）且文件非空；
-  2. **测试命令门禁**：带超时保护执行 `check_command`（自由文本任务通过 `$PREEN_FLOW_TASK` 环境变量安全传入，杜绝 Shell 命令注入），非零退出码按 `on_fail_goto` 与 `max_retries` 自动打回开发阶段闭环修复；
-  3. **人工审批门禁**：`require_approval = true` 阶段必须经 `preen flow approve <slug>` 显式签字后方可推进。
+  2. **测试命令门禁**：带超时保护执行 `check_command`（自由文本任务通过 `$PREEN_FLOW_TASK` 环境变量安全传入，杜绝 Shell 命令注入），非零退出码按 `on_fail_goto` 与 `max_retries` 自动打回开发阶段闭环修复。
 - **跨端原生转译**：同一套 `.toml` 工作流按目标客户端生态编译为 Claude `.js`、Kiro `.workflow.yaml`、Gemini CLI `.toml`、OpenCode/Cursor/Windsurf/Cline/Roo/Trae `.md` 命令或手动触发型 `SKILL.md`（`disable-model-invocation: true`），所有生成产物哈希记录于 `managed_workflows` 账本，卸载时干净移除。

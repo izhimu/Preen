@@ -957,9 +957,9 @@ pub struct RuntimeState {
     pub selected_role: Option<String>,
     pub selected_stage_index: usize,
     pub show_workflow_toml_source: bool,
+    pub expanded_workflow_checks: BTreeSet<String>,
     pub stage_draft_kind: WorkflowStageKind,
     pub stage_draft_pinned_agent: Option<ManagedAgentId>,
-    pub stage_draft_require_approval: bool,
     pub stage_draft_worktree: bool,
     pub candidate_draft_agent: ManagedAgentId,
 }

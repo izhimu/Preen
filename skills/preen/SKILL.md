@@ -17,7 +17,8 @@ tags:
 ## 核心红线与精确标识符字典
 
 - **纯结构化交互**：始终附加 `--json`；创建或修改资产与工作流必须走 CLI 参数或 `--stdin` / `--data`，**严禁绕过 CLI 直接手改或删除 `preen.toml`、`state.json` 及 `~/.agents/workflows/*.toml`**。
-- **非破坏与人工审批铁律**：未经用户明确授权，**严禁**传入 `--purge`、`--full-reset` 等破坏性参数；工作流处于 `awaiting_approval` 时必须停下交由人类确认，**严禁 AI 自行调用审批命令绕过人工门禁**。
+- **非破坏参数铁律**：未经用户明确授权，**严禁**传入 `--purge`、`--full-reset` 等破坏性参数。
+- **旁路边界**：Preen 只编译触发器、选路、记录冷却并推进状态门禁；Agent 子进程、终端与 Git worktree 均由宿主管理。
 - **16 款配置同步客户端 ID（`--agent`）**：
   - **Skills + MCP（14 款）**：`claude-code`（`claude`）、`codex`、`gemini-cli`（`gemini`）、`omp`（`oh-my-pi`）、`pi`（`pi-coding-agent`）、`antigravity`、`cursor`、`windsurf`、`opencode`、`vscode-copilot`（`vscode`）、`cline`、`roo-code`（`roo`）、`kiro`、`trae`
   - **仅 MCP（2 款）**：`zed`、`claude-desktop`
@@ -71,7 +72,7 @@ preen doctor [<name>] --timeout-secs 8 --json
 执行以下领域操作前，按需读取同目录下的对应专题参考文件以获取完整 Schema 与契约细节：
 
 - **确定性阶段门禁 DAG 工作流（`preen flow`）**：见 [references/workflows-dag.md](./references/workflows-dag.md)
-  - 速查：`preen flow <list|show|set|enable|disable|remove|start|status|step-run|next> ... --json`（支持 `transitions` 条件跳步、上游契约产物 SHA-256 防篡改锁定、`.attempt-N` 打回归档与 Worktree 隔离）。
+  - 速查：`preen flow <list|show|set|enable|disable|remove|start|status|prompt|next> ... --json`（纯旁路协议：宿主执行 Agent；支持 `--artifact-dir`、`transitions`、SHA-256 防篡改锁定与 `.attempt-N` 打回归档）。
 - **供应商额度池、429 冷却避让与角色路由（`preen provider|quota|route`）**：见 [references/routing-and-quota.md](./references/routing-and-quota.md)
   - 速查：`preen route pick --role <fast|design|code|review> --json`、`preen quota status --json`、`preen quota cooldown --model <id> --for 30m --json`。
 - **21 款 AI Agent 安装盘点、卸载预览与缓存瘦身（`preen agent`）**：见 [references/agent-lifecycle.md](./references/agent-lifecycle.md)

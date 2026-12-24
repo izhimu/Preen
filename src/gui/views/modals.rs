@@ -2611,17 +2611,6 @@ impl PreenAppView {
                     .gap(ui_length(8.0))
                     .child(toggle_chip(
                         p,
-                        "stage-draft-approval-chip",
-                        loc.tr("需人工审批确认后放行", "Require Human Approval Gate"),
-                        self.runtime.stage_draft_require_approval,
-                        cx.listener(|this, _, _, cx| {
-                            this.runtime.stage_draft_require_approval =
-                                !this.runtime.stage_draft_require_approval;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toggle_chip(
-                        p,
                         "stage-draft-worktree-chip",
                         loc.tr("启用 Git Worktree 隔离", "Git Worktree Isolation"),
                         self.runtime.stage_draft_worktree,

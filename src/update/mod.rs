@@ -229,6 +229,33 @@ fn check_at(client: &Client, endpoint: &str, target_build: Option<&str>) -> Resu
     )
 }
 
+const TEXT_BUSY_MAX_RETRIES: u32 = 5;
+
+fn is_text_file_busy(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// 多线程并行 fork 的子进程在 exec 前可能继承其他线程临时二进制的写句柄，导致短暂 ETXTBSY。
+fn retry_on_text_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for retry in 0..TEXT_BUSY_MAX_RETRIES {
+        match attempt() {
+            Err(error) if is_text_file_busy(&error) => {
+                std::thread::sleep(Duration::from_millis(2 << retry));
+            }
+            result => return result,
+        }
+    }
+    attempt()
+}
+
 pub(super) fn run_command_output(command: &mut Command) -> Result<String> {
     #[cfg(windows)]
     {
@@ -236,9 +263,7 @@ pub(super) fn run_command_output(command: &mut Command) -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let result = command
-        .stdin(Stdio::null())
-        .output()
+    let result = retry_on_text_busy(|| command.stdin(Stdio::null()).output())
         .with_context(|| format!("无法运行 {}", command.get_program().to_string_lossy()))?;
     ensure!(
         result.status.success(),
@@ -636,11 +661,14 @@ pub(super) fn unix_restart_handoff(path: &Path, version: &str) -> Result<()> {
     verify_version(path, version)?;
     let (mut parent, child) = UnixStream::pair()?;
     parent.set_read_timeout(Some(Duration::from_secs(20)))?;
-    let mut process = Command::new(path)
-        .arg("--after-update")
-        .stdin(Stdio::from(OwnedFd::from(child)))
-        .spawn()
-        .context("无法启动新版桌面")?;
+    let mut process = retry_on_text_busy(|| {
+        Command::new(path)
+            .arg("--after-update")
+            .stdin(Stdio::from(OwnedFd::from(child.try_clone()?)))
+            .spawn()
+    })
+    .context("无法启动新版桌面")?;
+    drop(child);
     let mut ready = [0; 1];
     let handshake = parent
         .read_exact(&mut ready)
@@ -1328,10 +1356,51 @@ mod tests {
         drop(payload_file);
 
         installation.replace(&good_rel, &good_payload).unwrap();
-        let out = Command::new(&installed).arg("--version").output().unwrap();
+        let out =
+            retry_on_text_busy(|| Command::new(&installed).arg("--version").output()).unwrap();
         assert_eq!(out.stdout, b"Preen 0.2.0\n");
         assert!(tmp.path().join("preen.previous").is_file());
         // Stale inode guard prevents double replacement without restarting
         assert!(installation.replace(&good_rel, &good_payload).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn text_busy_startup_retries_are_bounded_and_other_errors_return_immediately() {
+        // Transient ETXTBSY retries and eventually succeeds.
+        let mut calls = 0;
+        let value = retry_on_text_busy(|| {
+            calls += 1;
+            if calls <= 3 {
+                Err(io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok("ready")
+            }
+        })
+        .unwrap();
+        assert_eq!(value, "ready");
+        assert_eq!(calls, 4);
+
+        // Non-ETXTBSY startup errors return immediately without retry.
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let mut calls = 0;
+            let error = retry_on_text_busy(|| {
+                calls += 1;
+                Err::<(), _>(io::Error::from(kind))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(calls, 1);
+        }
+
+        // Persistent ETXTBSY stops after the fixed retry budget and returns the last ETXTBSY.
+        let mut calls = 0;
+        let error = retry_on_text_busy(|| {
+            calls += 1;
+            Err::<(), _>(io::Error::from_raw_os_error(libc::ETXTBSY))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ETXTBSY));
+        assert_eq!(calls, (TEXT_BUSY_MAX_RETRIES + 1) as usize);
     }
 }
