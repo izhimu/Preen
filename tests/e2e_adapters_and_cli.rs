@@ -2462,7 +2462,13 @@ fn flow_task_plan_compat_conflicts_cycles_and_save_without_prompt() {
     let saved_raw = fs::read_to_string(&saved_path).unwrap();
     assert!(!saved_raw.contains("SECRET_PROMPT_A"));
     assert!(!saved_raw.contains("SECRET_PROMPT_B"));
-    assert_eq!(val["data"]["saved_plan_path"], saved_path.to_str().unwrap());
+    assert_eq!(
+        val["data"]["saved_plan_path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/"),
+        saved_path.to_str().unwrap().replace('\\', "/")
+    );
 
     // 目录包含与多工作树重叠
     let overlap_plan = serde_json::json!([
@@ -4735,7 +4741,9 @@ fn flow_snapshot_diff_baseline_net_write_set_mode_and_multi_root() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(outside.contains(&"outside.txt") && outside.contains(&"chmod.txt"));
+    assert!(outside.contains(&"outside.txt"));
+    #[cfg(unix)]
+    assert!(outside.contains(&"chmod.txt"));
     assert!(!outside.contains(&"mod.txt"));
     assert!(diff["author_note"].as_str().unwrap().contains("作者"));
 
