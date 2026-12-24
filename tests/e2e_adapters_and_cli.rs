@@ -3228,30 +3228,32 @@ fn flow_task_plan_rev_dedup_paths_symlink_and_width_regressions() {
     );
 
     // 3. symlink_escape 不读取根外目录条目名
-    let outside = dir.path().join("outside-secret");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("TopSecretName.txt"), b"secret").unwrap();
-    std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
-    let sym_plan =
-        serde_json::json!([{"id":"L","role":"backend","write":["escape_link/topsecretname.txt"]}]);
-    let (sv, sraw) = task_stdin_json(
-        &ws,
-        &["flow", "task", "plan", "--stdin", "--cwd", w, "--json"],
-        &sym_plan.to_string(),
-    );
-    assert!(diag_codes(&sv).contains(&"symlink_escape".to_string()));
-    assert!(!diag_codes(&sv).contains(&"case_variant".to_string()));
-    assert!(
-        !sraw.contains("TopSecretName.txt"),
-        "must not leak outside entry name: {sraw}"
-    );
-    assert!(
-        sv["data"]["tasks"][0]["uncertain_scopes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "escape_link/topsecretname.txt")
-    );
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside-secret");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("TopSecretName.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+        let sym_plan = serde_json::json!([{"id":"L","role":"backend","write":["escape_link/topsecretname.txt"]}]);
+        let (sv, sraw) = task_stdin_json(
+            &ws,
+            &["flow", "task", "plan", "--stdin", "--cwd", w, "--json"],
+            &sym_plan.to_string(),
+        );
+        assert!(diag_codes(&sv).contains(&"symlink_escape".to_string()));
+        assert!(!diag_codes(&sv).contains(&"case_variant".to_string()));
+        assert!(
+            !sraw.contains("TopSecretName.txt"),
+            "must not leak outside entry name: {sraw}"
+        );
+        assert!(
+            sv["data"]["tasks"][0]["uncertain_scopes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "escape_link/topsecretname.txt")
+        );
+    }
 
     // 4. scope_missing 遵守拓扑顺序且单独成批
     let sm_plan = serde_json::json!([
@@ -4236,57 +4238,60 @@ fn flow_task_review_round3_regressions() {
     }));
 
     // R6: 直接文件软链与父目录软链越界均拒绝且报 tasks_symlink_escape
-    let dir_r6 = tempfile::tempdir().unwrap();
-    let ws_r6 = dir_r6.path().join("ws");
-    fs::create_dir_all(ws_r6.join(".preen/flow")).unwrap();
-    let outside_dir = dir_r6.path().join("outside");
-    fs::create_dir_all(&outside_dir).unwrap();
-    let secret_plan = serde_json::json!([{"id":"SECRET_OUTSIDE_TASK","role":"backend","write":["src/secret.rs"]}]).to_string();
-    let outside_file = outside_dir.join("secret_tasks.json");
-    fs::write(&outside_file, &secret_plan).unwrap();
-    fs::create_dir_all(ws_r6.join(".preen/flow/sym-test")).unwrap();
-    std::os::unix::fs::symlink(&outside_file, ws_r6.join(".preen/flow/sym-test/tasks.json"))
-        .unwrap();
-    let out_r6a = task_test_cli(
-        &ws_r6,
-        &[
-            "flow",
-            "task",
-            "plan",
-            "--slug",
-            "sym-test",
-            "--cwd",
-            ws_r6.to_str().unwrap(),
-        ],
-    );
-    assert!(!out_r6a.status.success(), "R6 file symlink must fail");
-    let err_r6a = String::from_utf8_lossy(&out_r6a.stderr);
-    assert!(
-        err_r6a.contains("tasks_symlink_escape"),
-        "R6 stderr: {err_r6a}"
-    );
-    assert!(!String::from_utf8_lossy(&out_r6a.stdout).contains("SECRET_OUTSIDE_TASK"));
+    #[cfg(unix)]
+    {
+        let dir_r6 = tempfile::tempdir().unwrap();
+        let ws_r6 = dir_r6.path().join("ws");
+        fs::create_dir_all(ws_r6.join(".preen/flow")).unwrap();
+        let outside_dir = dir_r6.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let secret_plan = serde_json::json!([{"id":"SECRET_OUTSIDE_TASK","role":"backend","write":["src/secret.rs"]}]).to_string();
+        let outside_file = outside_dir.join("secret_tasks.json");
+        fs::write(&outside_file, &secret_plan).unwrap();
+        fs::create_dir_all(ws_r6.join(".preen/flow/sym-test")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, ws_r6.join(".preen/flow/sym-test/tasks.json"))
+            .unwrap();
+        let out_r6a = task_test_cli(
+            &ws_r6,
+            &[
+                "flow",
+                "task",
+                "plan",
+                "--slug",
+                "sym-test",
+                "--cwd",
+                ws_r6.to_str().unwrap(),
+            ],
+        );
+        assert!(!out_r6a.status.success(), "R6 file symlink must fail");
+        let err_r6a = String::from_utf8_lossy(&out_r6a.stderr);
+        assert!(
+            err_r6a.contains("tasks_symlink_escape"),
+            "R6 stderr: {err_r6a}"
+        );
+        assert!(!String::from_utf8_lossy(&out_r6a.stdout).contains("SECRET_OUTSIDE_TASK"));
 
-    fs::write(outside_dir.join("tasks.json"), &secret_plan).unwrap();
-    std::os::unix::fs::symlink(&outside_dir, ws_r6.join(".preen/flow/sym-parent")).unwrap();
-    let out_r6b = task_test_cli(
-        &ws_r6,
-        &[
-            "flow",
-            "task",
-            "plan",
-            "--slug",
-            "sym-parent",
-            "--cwd",
-            ws_r6.to_str().unwrap(),
-        ],
-    );
-    assert!(!out_r6b.status.success(), "R6 parent symlink must fail");
-    let err_r6b = String::from_utf8_lossy(&out_r6b.stderr);
-    assert!(
-        err_r6b.contains("tasks_symlink_escape"),
-        "R6 parent stderr: {err_r6b}"
-    );
+        fs::write(outside_dir.join("tasks.json"), &secret_plan).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, ws_r6.join(".preen/flow/sym-parent")).unwrap();
+        let out_r6b = task_test_cli(
+            &ws_r6,
+            &[
+                "flow",
+                "task",
+                "plan",
+                "--slug",
+                "sym-parent",
+                "--cwd",
+                ws_r6.to_str().unwrap(),
+            ],
+        );
+        assert!(!out_r6b.status.success(), "R6 parent symlink must fail");
+        let err_r6b = String::from_utf8_lossy(&out_r6b.stderr);
+        assert!(
+            err_r6b.contains("tasks_symlink_escape"),
+            "R6 parent stderr: {err_r6b}"
+        );
+    }
 
     // R7: plans/1.json 损坏时 list 不吞错，报 plan_load_error 且 completeness=partial
     let dir_r7 = tempfile::tempdir().unwrap();
@@ -4572,6 +4577,7 @@ fn flow_snapshot_capture_nongit_excludes_limits_and_special_chars() {
 
 #[test]
 fn flow_snapshot_diff_baseline_net_write_set_mode_and_multi_root() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("ws");
@@ -4580,6 +4586,7 @@ fn flow_snapshot_diff_baseline_net_write_set_mode_and_multi_root() {
     for f in ["dirty.txt", "mod.txt", "del.txt", "chmod.txt"] {
         fs::write(ws.join(f), format!("init-{f}\n")).unwrap();
     }
+    #[cfg(unix)]
     fs::set_permissions(ws.join("chmod.txt"), fs::Permissions::from_mode(0o644)).unwrap();
     snap_git_commit(&ws);
     fs::write(ws.join("dirty.txt"), "dirty-pre-baseline\n").unwrap();
@@ -4609,6 +4616,7 @@ fn flow_snapshot_diff_baseline_net_write_set_mode_and_multi_root() {
     fs::write(ws.join("outside.txt"), "outside\n").unwrap();
     fs::write(ws.join("mod.txt"), "mod-new\n").unwrap();
     fs::remove_file(ws.join("del.txt")).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(ws.join("chmod.txt"), fs::Permissions::from_mode(0o755)).unwrap();
 
     let ws_file = ws.join("ws.json");
@@ -4694,6 +4702,7 @@ fn flow_snapshot_diff_baseline_net_write_set_mode_and_multi_root() {
         .collect();
     assert!(modified.contains(&"mod.txt"));
     assert!(!modified.contains(&"chmod.txt"));
+    #[cfg(unix)]
     assert!(
         diff["mode_changed"]
             .as_array()
