@@ -4063,6 +4063,10 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("Src/a.rs"), "pub fn upper() {}\n").unwrap();
         fs::write(root.join("src/a.rs"), "pub fn lower() {}\n").unwrap();
+        // Case-insensitive filesystems collapse src/ and Src/; skip there.
+        if fs::read_to_string(root.join("Src/a.rs")).unwrap() != "pub fn upper() {}\n" {
+            return;
+        }
 
         let mut u = spec("U");
         u.write = vec!["Src/a.rs".into()];

@@ -695,7 +695,7 @@ pub fn build_worker_context(
 #[cfg(unix)]
 type DirIdentity = (u64, u64);
 #[cfg(not(unix))]
-type DirIdentity = ();
+type DirIdentity = u8;
 
 fn dir_identity(meta: &fs::Metadata) -> DirIdentity {
     #[cfg(unix)]
@@ -706,7 +706,7 @@ fn dir_identity(meta: &fs::Metadata) -> DirIdentity {
     #[cfg(not(unix))]
     {
         let _ = meta;
-        ()
+        0
     }
 }
 
@@ -731,6 +731,8 @@ fn ensure_plain_file(path: &Path) -> Result<()> {
 }
 
 fn ensure_plain_file_with_self_alias_cleanup(attempt_dir: &Path, path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = attempt_dir;
     ensure_plain_file_metadata_basic(path)?;
     #[cfg(unix)]
     {

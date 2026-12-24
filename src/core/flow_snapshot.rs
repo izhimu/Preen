@@ -4270,6 +4270,12 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let tmp = tempfile::tempdir().unwrap();
+        // macOS APFS rejects non-UTF-8 filenames; only run where the fs accepts them.
+        let probe = tmp.path().join(OsStr::from_bytes(b"probe\x80"));
+        if fs::write(&probe, b"data").is_err() {
+            return;
+        }
+        fs::remove_file(&probe).unwrap();
         for raw in [b"bad\x80".as_slice(), b"bad\x81".as_slice()] {
             let p = tmp.path().join(OsStr::from_bytes(raw));
             fs::write(&p, b"data").unwrap();

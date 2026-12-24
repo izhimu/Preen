@@ -3217,7 +3217,10 @@ mod tests {
         assert_eq!(loaded_legacy.status, FlowRunStatus::Running);
         assert!(loaded_legacy.last_gate_error.is_none());
         assert!(loaded_legacy.legacy_worktree_fallback);
-        assert_eq!(effective_artifact_root(&loaded_legacy).unwrap(), legacy_wt);
+        assert_eq!(
+            effective_artifact_root(&loaded_legacy).unwrap(),
+            fs::canonicalize(&legacy_wt).unwrap()
+        );
         let inspected = inspect_flow_run(
             &ws, &wf, "old-run", None, &providers, &models, &routing, &quota, &inv,
         )
