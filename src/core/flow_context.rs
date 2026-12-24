@@ -2403,6 +2403,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn export_recovers_meta_when_matching_pending_exists() {
         let tmp = TempDir::new().unwrap();

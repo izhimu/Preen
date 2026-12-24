@@ -4209,33 +4209,35 @@ fn flow_task_review_round3_regressions() {
     fs::create_dir_all(ws_r4.join("src")).unwrap();
     fs::write(ws_r4.join("Src/a.rs"), "pub fn upper() {}\n").unwrap();
     fs::write(ws_r4.join("src/a.rs"), "pub fn lower() {}\n").unwrap();
-    let (p_r4, _) = task_stdin_json(
-        &ws_r4,
-        &[
-            "flow",
-            "task",
-            "plan",
-            "--stdin",
-            "--cwd",
-            ws_r4.to_str().unwrap(),
-            "--json",
-        ],
-        &serde_json::json!([
-            {"id":"U","role":"backend","write":["Src/a.rs"]},
-            {"id":"L","role":"backend","write":["src/a.rs"]}
-        ])
-        .to_string(),
-    );
-    let tasks_r4 = p_r4["data"]["tasks"].as_array().unwrap();
-    let u_r4 = tasks_r4.iter().find(|t| t["id"] == "U").unwrap();
-    let l_r4 = tasks_r4.iter().find(|t| t["id"] == "L").unwrap();
-    assert_eq!(u_r4["write_paths"][0], "Src/a.rs");
-    assert_eq!(l_r4["write_paths"][0], "src/a.rs");
-    assert_ne!(u_r4["task_digest"], l_r4["task_digest"]);
-    assert!(p_r4["data"]["batches"].as_array().unwrap().iter().any(|b| {
-        let ids = b["tasks"].as_array().unwrap();
-        ids.iter().any(|t| t == "U") && ids.iter().any(|t| t == "L")
-    }));
+    if fs::read_to_string(ws_r4.join("Src/a.rs")).unwrap() == "pub fn upper() {}\n" {
+        let (p_r4, _) = task_stdin_json(
+            &ws_r4,
+            &[
+                "flow",
+                "task",
+                "plan",
+                "--stdin",
+                "--cwd",
+                ws_r4.to_str().unwrap(),
+                "--json",
+            ],
+            &serde_json::json!([
+                {"id":"U","role":"backend","write":["Src/a.rs"]},
+                {"id":"L","role":"backend","write":["src/a.rs"]}
+            ])
+            .to_string(),
+        );
+        let tasks_r4 = p_r4["data"]["tasks"].as_array().unwrap();
+        let u_r4 = tasks_r4.iter().find(|t| t["id"] == "U").unwrap();
+        let l_r4 = tasks_r4.iter().find(|t| t["id"] == "L").unwrap();
+        assert_eq!(u_r4["write_paths"][0], "Src/a.rs");
+        assert_eq!(l_r4["write_paths"][0], "src/a.rs");
+        assert_ne!(u_r4["task_digest"], l_r4["task_digest"]);
+        assert!(p_r4["data"]["batches"].as_array().unwrap().iter().any(|b| {
+            let ids = b["tasks"].as_array().unwrap();
+            ids.iter().any(|t| t == "U") && ids.iter().any(|t| t == "L")
+        }));
+    }
 
     // R6: 直接文件软链与父目录软链越界均拒绝且报 tasks_symlink_escape
     #[cfg(unix)]

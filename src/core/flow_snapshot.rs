@@ -2871,7 +2871,12 @@ mod tests {
         write_at(root, "vitest.config.ts", "export default {}");
         write_at(root, "src/lib.rs", "fn main() {}");
         write_at(root, "target/debug/bin", "artifact");
-        write_at(root, "weird:name\nfile.txt", "special");
+        let weird_name = if cfg!(windows) {
+            "weird name (1).txt"
+        } else {
+            "weird:name\nfile.txt"
+        };
+        write_at(root, weird_name, "special");
 
         let opts = CaptureOptions {
             exclude_rules: vec![".git".into(), ".preen".into(), "target".into()],
@@ -2888,7 +2893,7 @@ mod tests {
         assert!(find_entry(&m, "package-lock.json").is_some());
         assert!(find_entry(&m, "bun.lock").is_some());
         assert!(find_entry(&m, "vitest.config.ts").is_some());
-        assert!(find_entry(&m, "weird:name\nfile.txt").is_some());
+        assert!(find_entry(&m, weird_name).is_some());
 
         // Include rules restrict to src/.
         let inc_opts = CaptureOptions {
