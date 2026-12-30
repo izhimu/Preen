@@ -96,12 +96,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// 扫描本机已安装的 16 大主流 AI Agent 客户端及漂移/未纳管资产
+    /// 扫描本机已安装的 17 大主流 AI Agent 客户端及漂移/未纳管资产
     Scan {
         /// 自动将外部未纳管的现有 Skills 与 MCP 服务安全去重导入至 Preen
         #[arg(long)]
         import: bool,
-        /// 仅针对指定 Agent 扫描或导入（如 claude, codex, gemini, omp, pi, cursor, antigravity, vscode, roo, zed, trae, kiro）
+        /// 仅针对指定 Agent 扫描或导入（如 claude, codex, gemini, kimi, omp, pi, cursor, antigravity, vscode, roo, zed, trae, kiro）
         #[arg(long)]
         agent: Option<String>,
         /// 展示详细的检出状态、多宿主路径、漂移条目、禁用项与解析错误
@@ -127,7 +127,7 @@ pub enum Commands {
         #[arg(long)]
         include_disabled: bool,
     },
-    /// 自动扫描并管理本机 AI Agent（claude、codex、gemini、opencode、pi、omp、openclaw 等命令与用户目录：卸载与数据清理）
+    /// 自动扫描并管理本机 AI Agent（claude、codex、gemini、kimi、opencode、pi、omp、openclaw 等命令与用户目录：卸载与数据清理）
     Agent {
         #[command(subcommand)]
         action: agent_cmd::AgentCommands,
@@ -406,7 +406,7 @@ pub enum BackupCommands {
     List,
     /// 将指定客户端的配置文件恢复为最近一次写前备份快照
     Restore {
-        /// 客户端名称（如 claude, codex, gemini, cursor, opencode, cline, vscode, zed）
+        /// 客户端名称（如 claude, codex, gemini, kimi, cursor, opencode, cline, vscode, zed）
         agent: String,
     },
 }

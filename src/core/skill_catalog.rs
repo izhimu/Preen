@@ -45,6 +45,7 @@ pub const KNOWN_PROJECT_SKILL_DIRS: &[&str] = &[
     ".github/skills",
     ".trae/skills",
     ".kiro/skills",
+    ".kimi-code/skills",
     ".goose/skills",
 ];
 
@@ -281,7 +282,7 @@ pub fn goose_global_skills_dir(paths: &PreenPaths) -> PathBuf {
 }
 
 /// Enumerates all built-in mainstream global Skill directories (universal `~/.agents/skills`,
-/// all 16 `AgentId` native & extra read dirs, plus Goose).
+/// all 17 `AgentId` native & extra read dirs, plus Goose).
 pub fn builtin_skill_directories(paths: &PreenPaths) -> Vec<SkillDirectoryEntry> {
     let mut dirs = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
@@ -625,7 +626,7 @@ fn slugify_or_raw(name: &str) -> String {
 
 /// Builds the unified, deduplicated Skill catalog combining:
 /// 1. Managed skills registered in `preen.toml`
-/// 2. Built-in mainstream global directories (`~/.agents/skills`, all 16 `AgentId`s, Goose)
+/// 2. Built-in mainstream global directories (`~/.agents/skills`, all 17 `AgentId`s, Goose)
 /// 3. Enabled user-configured custom directories & project workspaces
 pub fn build_skill_catalog(
     paths: &PreenPaths,

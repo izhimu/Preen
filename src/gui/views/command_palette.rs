@@ -138,8 +138,8 @@ impl PreenAppView {
                 category: cat_action,
                 detail: loc
                     .tr(
-                        "检测全部 16 个主流 AI 客户端状态",
-                        "Scan all 16 mainstream AI clients",
+                        "检测全部 17 个主流 AI 客户端状态",
+                        "Scan all 17 mainstream AI clients",
                     )
                     .into(),
                 shortcut: Some(format!("{mod_p}R")),

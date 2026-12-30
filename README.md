@@ -11,7 +11,7 @@
 
 ## 为什么需要 Preen
 
-同时使用 Claude Code、Codex CLI、Gemini CLI、Oh My Pi (OMP)、Pi、Antigravity、Cursor、Windsurf、OpenCode、VS Code Copilot、Zed、Cline 等多款 AI 编程工具时，本地工程环境往往面临四个痛点：
+同时使用 Claude Code、Codex CLI、Gemini CLI、Kimi Code CLI、Oh My Pi (OMP)、Pi、Antigravity、Cursor、Windsurf、OpenCode、VS Code Copilot、Zed、Cline 等多款 AI 编程工具时，本地工程环境往往面临四个痛点：
 
 - **技能与配置割裂**：同一个 `SKILL.md` 与工作流指令在 `~/.claude`、`~/.codex`、`~/.gemini` 等多处重复拷贝，各客户端 JSON / JSONC / TOML 的 MCP 字段与环境变量语法（`${env:VAR}`、`${VAR}`、`{env:VAR}`、`bearer_token_env_var`）互不兼容。
 - **上下文冗余**：所有 MCP 服务常驻全开会占用大量系统提示词 Token，缺少按客户端快速开关与量化评估开销的直观入口。
@@ -25,13 +25,13 @@ Preen 采用**零流量代理、零后台数据库守护进程**的纯粹本地�
 1. **总览（Overview）**：紫晶辉光一键同步 Hero 卡、宿主真实安装门控检出、漂移/冲突干跑预览（`Sync Preview`），以及单客户端 `860×620` 双栏标签式（`Skills` / `MCP 服务`）批量配置工作台。
 2. **Skills 统一仓库（`~/.agents/skills` & 外部源）**：兼容开放 Agent Skills 标准，内置官方 [`preen` Skill](skills/preen/SKILL.md) 一键安装与同步（`install-self`），支持通用目录（Universal）挂载、自定义外部目录/项目工作区（`[[skill_sources]]`）、非破坏原位纳管（`adopt`）、外链技能一键固化迁入标准库（`consolidate`）、GitHub 子目录拉取更新与跨平台软链/Junction/原子复制。
 3. **MCP 服务管理**：统一维护 `stdio`、`Streamable HTTP` 与 `SSE` 服务定义、跨客户端环境变量占位符自动转译、JSON/JSONC 代码片段一键粘贴导入，以及按需握手耗时与 Schema Token 开销探测（`preen doctor`）。
-4. **Agents 盘点、卸载与存储清理（21 款 Agent）**：自动扫描 21 款主流 CLI 与桌面 IDE Agent 的多渠道安装路径、本机版本与目录体积占用，提供渠道感知卸载（`uninstall`）、安全缓存瘦身（`SafeSlim`）以及带配置快照与软链防穿透保护的彻底重置（`FullReset`）。
+4. **Agents 盘点、卸载与存储清理（22 款 Agent）**：自动扫描 22 款主流 CLI 与桌面 IDE Agent 的多渠道安装路径、本机版本与目录体积占用，提供渠道感知卸载（`uninstall`）、安全缓存瘦身（`SafeSlim`）以及带配置快照与软链防穿透保护的彻底重置（`FullReset`）。
 5. **供应商与实时额度池（Providers & Quota）**：**零硬编码预设**，无需后台 Daemon 或 SQLite；基于跨进程文件锁 `quota.json` 与**跨周期读时自动解锁**管理滚动窗口（Rolling）、月度周期与按量 API 池，支持单模型独立 429 冷却（不阻塞同供应商其他模型）、本地探针刷新，以及 GUI 后台无感持久化与 `.toml` 配置包导入/导出。
 6. **确定性阶段工作流与角色路由（Workflows & Role Routing）**：
    - **语义角色路由**：零预设按需定义角色（如 `fast` / `design` / `code` / `review`）与候选降级梯队，结合本机已安装 CLI 与实时 `quota.json` 冷却状态确定性裁决最优 `(Agent, Model)`，自动兼容 Codex `0.178+` 与旧版无头执行参数。
    - **阶段门禁状态机**：可视化编排多阶段流水线（后台自动持久化，支持显式 `.toml` 导入/导出），强制产物非空校验与测试命令失败自动回跳（`on_fail_goto`），一键跨端转译为原生 `.js`、`.workflow.yaml`、`.toml`、`.md` 斜杠命令或手动触发型 `SKILL.md`。
 
-## 支持的 16 大配置同步客户端（及 21 款生命周期管理 Agent）
+## 支持的 17 大配置同步客户端（及 22 款生命周期管理 Agent）
 
 | 客户端 | Skills 启停 | MCP 启停 | 原生配置与技能路径（无损保注释/扩展字段） |
 | :--- | :---: | :---: | :--- |
@@ -40,6 +40,7 @@ Preen 采用**零流量代理、零后台数据库守护进程**的纯粹本地�
 | **Gemini CLI** | 支持 | 支持 | `~/.gemini/settings.json` · `~/.gemini/skills/` |
 | **Oh My Pi (OMP)** | 支持 | 支持 | `~/.omp/agent/mcp.json`（保留 `$schema` 与 `disabledServers`）· `~/.omp/agent/skills/` |
 | **Pi Coding Agent** | 支持 | 支持 | `~/.pi/agent/mcp.json`（`stdio` / Streamable HTTP）· `~/.pi/agent/skills/` |
+| **Kimi Code CLI** | 支持 | 支持 | `~/.kimi-code/mcp.json`（支持 `KIMI_CODE_HOME`）· `~/.kimi-code/skills/` |
 | **Antigravity** | 支持 | 支持 | `~/.gemini/antigravity/mcp_config.json` · `skills/` |
 | **Cursor** | 支持 | 支持 | `~/.cursor/mcp.json` · `~/.cursor/skills/` |
 | **Windsurf** | 支持 | 支持 | `~/.codeium/windsurf/mcp_config.json` · `~/.codeium/windsurf/skills/` |
@@ -52,7 +53,7 @@ Preen 采用**零流量代理、零后台数据库守护进程**的纯粹本地�
 | **Zed** | 仅 MCP | 支持 | `~/.config/zed/settings.json`（`context_servers` 保注释） |
 | **Claude Desktop** | 仅 MCP | 支持 | `Claude/claude_desktop_config.json` |
 
-> **Agents 视图额外支持生命周期与缓存管理**：`OpenClaw`、`Qwen Code`、`Goose`、`Aider`、`Factory Droid`、`Amp`、`Crush` 等共 21 款本地 AI 工具。
+> **Agents 视图额外支持生命周期与缓存管理**：`OpenClaw`、`Qwen Code`、`Goose`、`Aider`、`Factory Droid`、`Amp`、`Crush` 等共 22 款本地 AI 工具。
 
 ## 快速开始
 
@@ -69,7 +70,7 @@ preen
 桌面端的全部能力均可通过 CLI 执行，所有子命令均支持 `--json` 结构化输出（随仓附带 [`skills/preen/SKILL.md`](skills/preen/SKILL.md) 供本地 AI 助手直接自省调用）：
 
 ```bash
-# 1. 扫描本机 16 大客户端并预览/执行零破坏自动配置
+# 1. 扫描本机 17 大客户端并预览/执行零破坏自动配置
 preen scan --verbose
 preen auto --dry-run
 preen auto --agent detected --on-conflict skip
@@ -86,7 +87,7 @@ preen skill update --all
 preen mcp enable waldo --agent detected
 preen doctor
 
-# 4. 本机 21 款 AI Agent 盘点、卸载预览与安全缓存瘦身
+# 4. 本机 22 款 AI Agent 盘点、卸载预览与安全缓存瘦身
 preen agent list
 preen agent clean codex --dry-run
 
@@ -105,6 +106,19 @@ preen flow start feature-sop --slug auth-refactor --task "重构鉴权中间件"
 # 6. 检查 Preen 自身 GitHub Releases 最新正式版本或执行 SHA-256 校验自更新
 preen update --check
 ```
+
+### 运行中升级工作流
+
+新版 `flow start` 将已验证的定义按 SHA-256 存入 Preen 数据目录的 `flow-definitions/`，在运行状态中记录 `definition_hash`。同一实例的 `status`、`prompt`、`next` 和指定对应 `--workflow`、`--slug` 的 `context` 使用这个版本。路由与额度仍动态查询。新实例使用最新定义。迁移机器时请一并保留快照。
+
+旧实例没有摘要，需从可信备份找回启动时的 TOML。核对原始阶段、产物和门禁后，在原工作区执行以下命令。已经固定的实例只接受摘要一致的恢复文件，快照损坏或丢失时不会自动切到新版。不要用同名 `start` 恢复，它会重置实例。
+
+```bash
+preen flow pin auth-refactor --from /trusted/backup/feature-sop.toml --json
+preen flow status auth-refactor --json
+```
+
+Lite 的 `execution_guidance` 提醒宿主在规划时识别相同的编译范围，优先合并重构建，局部自测保留互补检查。仅在阶段契约允许时记录替代证据。由 `next` 执行完整终验，源码、配置或验证输入有变化时重新验证。Preen 不以历史退出码或日志替代门禁。宿主优先等待完成事件，无法订阅时采用限时退避查询。
 
 ### 从源码构建
 

@@ -37,7 +37,7 @@ pub enum AgentCommands {
     },
     /// 查看单个指定 Agent 的可执行路径、多副本阴影检测与各用户目录体积明细
     Info {
-        /// Agent 名称或命令名（如 claude, codex, gemini, opencode, pi, omp, openclaw）
+        /// Agent 名称或命令名（如 claude, codex, gemini, kimi, opencode, pi, omp, openclaw）
         name: String,
     },
     /// 卸载指定 Agent 的可执行文件或全局包（默认保留用户配置，加 `--purge` 彻底清除）

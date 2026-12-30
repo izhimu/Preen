@@ -18,6 +18,8 @@ pub enum EnvVarSyntax {
     /// Oh My Pi (`~/.omp/agent/mcp.json`): pure env values resolve by bare env var name (`VAR`),
     /// while composite strings (such as `Authorization: Bearer ...`) resolve via `!printf ...`.
     OmpNative,
+    /// No native placeholder interpolation (Kimi Code CLI): preserve strings verbatim on read/write.
+    Literal,
 }
 
 /// Returns `true` if `name` is a valid POSIX-style environment variable identifier.
@@ -89,6 +91,9 @@ pub fn normalize_env_map_entry_from(key: &str, input: &str, source: EnvVarSyntax
 /// Normalizes an Agent's native env placeholder syntax into Preen's canonical `${env:VAR}` form.
 /// Preserves VS Code `${input:...}` / `${workspaceFolder}` variables and `${VAR:-default}` fallbacks.
 pub fn normalize_env_placeholders_from(input: &str, source: EnvVarSyntax) -> String {
+    if matches!(source, EnvVarSyntax::Literal) {
+        return input.to_owned();
+    }
     if matches!(source, EnvVarSyntax::OmpNative) {
         let trimmed = input.trim();
         if let Some(cmd) = trimmed.strip_prefix('!').map(str::trim) {
@@ -201,7 +206,7 @@ pub fn normalize_env_placeholders(input: &str) -> String {
 pub fn translate_env_placeholders(input: &str, target: EnvVarSyntax) -> String {
     if matches!(
         target,
-        EnvVarSyntax::DollarEnvBrace | EnvVarSyntax::CodexNative
+        EnvVarSyntax::DollarEnvBrace | EnvVarSyntax::CodexNative | EnvVarSyntax::Literal
     ) {
         return input.to_owned();
     }
@@ -236,7 +241,8 @@ pub fn translate_env_placeholders(input: &str, target: EnvVarSyntax) -> String {
                     }
                     EnvVarSyntax::DollarEnvBrace
                     | EnvVarSyntax::CodexNative
-                    | EnvVarSyntax::OmpNative => {
+                    | EnvVarSyntax::OmpNative
+                    | EnvVarSyntax::Literal => {
                         out.push_str("${env:");
                         out.push_str(var_name);
                         out.push('}');
@@ -561,6 +567,14 @@ mod tests {
                 EnvVarSyntax::OmpNative
             ),
             "Bearer ${env:OMP_TOKEN}"
+        );
+        assert_eq!(
+            normalize_env_placeholders_from("${RAW} {env:RAW2} ${env:RAW3}", EnvVarSyntax::Literal),
+            "${RAW} {env:RAW2} ${env:RAW3}"
+        );
+        assert_eq!(
+            translate_env_placeholders("${env:RAW} ${RAW2}", EnvVarSyntax::Literal),
+            "${env:RAW} ${RAW2}"
         );
     }
 

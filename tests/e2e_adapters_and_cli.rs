@@ -41,11 +41,11 @@ fn cargo_lock_pins_remote_perch_ui_with_zero_local_patch_paths() {
 }
 
 #[test]
-fn all_sixteen_adapters_scan_import_mount_roundtrip_and_backup_restore() {
+fn all_seventeen_adapters_scan_import_mount_roundtrip_and_backup_restore() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let paths = PreenPaths::for_root(tmp.path());
 
-    // 1. Seed pre-existing handwritten configs across all 16 mainstream Agents
+    // 1. Seed pre-existing handwritten configs across all 17 mainstream Agents
     let claude_cfg = adapter_for(AgentId::ClaudeCode).config_path(&paths);
     fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
     fs::write(
@@ -349,6 +349,42 @@ trust_level = "trusted"
     )
     .unwrap();
 
+    // Kimi Code CLI 2.11.1 (`~/.kimi-code/mcp.json`, explicit `transport` + `enabled` + `auth`/`bearerTokenEnvVar`)
+    let kimi_cfg = adapter_for(AgentId::KimiCli).config_path(&paths);
+    fs::create_dir_all(kimi_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &kimi_cfg,
+        r#"{
+  "mcpServers": {
+    "kimi-docs": {
+      "url": "https://kimi.example.com/mcp",
+      "transport": "http",
+      "auth": "oauth",
+      "bearerTokenEnvVar": "KIMI_DOCS_BEARER",
+      "headers": { "Authorization": "Bearer ${env:KIMI_DOCS_TOKEN}" },
+      "enabled": true
+    },
+    "kimi-url-default": {
+      "url": "https://kimi.example.com/sse"
+    },
+    "kimi-local": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-time"],
+      "env": { "TZ": "UTC" },
+      "enabled": true
+    },
+    "kimi-disabled": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["disabled.js"],
+      "enabled": false
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
     // Seed identical unmanaged skill in Claude Code & Codex
     for agent in [AgentId::ClaudeCode, AgentId::Codex] {
         let skill_dir = adapter_for(agent)
@@ -363,19 +399,19 @@ trust_level = "trusted"
         .unwrap();
     }
 
-    // 2. Scan & deduplicated import across all 16 agents
+    // 2. Scan & deduplicated import across all 17 agents
     let mut config = PreenConfig::default();
     let mut ledger = OwnershipLedger::default();
     let report =
         scan_host_agents(&paths, &mut config, &mut ledger, Some(None)).expect("scan --import");
 
-    assert_eq!(report.agents.len(), 16);
+    assert_eq!(report.agents.len(), 17);
     assert!(
         report
             .agents
             .iter()
             .all(|s| s.detection_status == DetectionStatus::Configured && s.parse_error.is_none()),
-        "all 16 seeded agents must be detected without parse errors"
+        "all 17 seeded agents must be detected without parse errors"
     );
 
     // `filesystem` deduplicated across Claude + Codex
@@ -419,12 +455,16 @@ trust_level = "trusted"
         "kiro-aws",
         "omp-dbx",
         "pi-docs",
+        "kimi-docs",
+        "kimi-url-default",
+        "kimi-local",
     ] {
         assert!(
             config.mcp_servers.contains_key(key),
             "missing imported MCP `{key}`"
         );
     }
+    assert!(!config.mcp_servers.contains_key("kimi-disabled"));
     assert_eq!(
         config.mcp_servers["kiro-aws"].headers["Authorization"],
         "Bearer ${env:KIRO_TOKEN}"
@@ -436,6 +476,22 @@ trust_level = "trusted"
     assert_eq!(
         config.mcp_servers["pi-docs"].headers["Authorization"],
         "Bearer ${env:PI_DOCS_TOKEN}"
+    );
+    assert_eq!(
+        config.mcp_servers["kimi-docs"].transport,
+        McpTransport::Http
+    );
+    assert_eq!(
+        config.mcp_servers["kimi-docs"].headers["Authorization"],
+        "Bearer ${env:KIMI_DOCS_TOKEN}"
+    );
+    assert_eq!(
+        config.mcp_servers["kimi-url-default"].transport,
+        McpTransport::Http
+    );
+    assert_eq!(
+        config.mcp_servers["kimi-local"].transport,
+        McpTransport::Stdio
     );
     assert_eq!(config.mcp_servers["zed-fs"].command.as_deref(), Some("npx"));
 
@@ -487,7 +543,7 @@ trust_level = "trusted"
         }
     }
 
-    // 4. Upsert HTTP MCP with `${env:API_GW_TOKEN}` across all 16 agents
+    // 4. Upsert HTTP MCP with `${env:API_GW_TOKEN}` across all 17 agents
     let gw_mcp = McpServerEntry {
         transport: McpTransport::Http,
         description: Some("Unified gateway".into()),
@@ -497,7 +553,7 @@ trust_level = "trusted"
         ..Default::default()
     };
     upsert_managed_mcp(&paths, &mut config, &mut ledger, "gateway", gw_mcp)
-        .expect("upsert gateway across all 16 agents");
+        .expect("upsert gateway across all 17 agents");
 
     // Verify per-agent schema & env-syntax fidelity + preservation of unmanaged keys
     let codex_after = fs::read_to_string(&codex_cfg).unwrap();
@@ -568,6 +624,33 @@ trust_level = "trusted"
     let pi_after = fs::read_to_string(&pi_cfg).unwrap();
     assert!(pi_after.contains("Bearer ${API_GW_TOKEN}"));
     assert!(pi_after.contains("\"toolExposure\": \"direct\""));
+    let kimi_after = fs::read_to_string(&kimi_cfg).unwrap();
+    assert!(kimi_after.contains("\"transport\": \"http\""));
+    assert!(kimi_after.contains("\"enabled\": true"));
+    assert!(kimi_after.contains("\"auth\": \"oauth\""));
+    assert!(kimi_after.contains("\"bearerTokenEnvVar\": \"KIMI_DOCS_BEARER\""));
+    assert!(kimi_after.contains("Bearer ${env:API_GW_TOKEN}"));
+    let mut updated_kimi = config.mcp_servers["kimi-docs"].clone();
+    updated_kimi.url = Some("https://kimi.example.com/v2/mcp".into());
+    upsert_managed_mcp(&paths, &mut config, &mut ledger, "kimi-docs", updated_kimi).unwrap();
+    let kimi_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&kimi_cfg).unwrap()).unwrap();
+    assert_eq!(
+        kimi_json["mcpServers"]["kimi-docs"]["auth"].as_str(),
+        Some("oauth")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["kimi-docs"]["bearerTokenEnvVar"].as_str(),
+        Some("KIMI_DOCS_BEARER")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["kimi-docs"]["transport"].as_str(),
+        Some("http")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["kimi-docs"]["enabled"].as_bool(),
+        Some(true)
+    );
     assert!(
         fs::read_to_string(&cline_vscode)
             .unwrap()
@@ -595,7 +678,7 @@ trust_level = "trusted"
     assert!(cline_after.contains("\"read_doc\""));
     assert!(cline_after.contains("\"timeout\": 60"));
 
-    // 5. SSE capability guard: Codex, Antigravity & Pi skipped cleanly with warnings
+    // 5. SSE capability guard: Codex, Antigravity & Pi skipped cleanly; Kimi Code 2.11.1 supports SSE
     let sse_mcp = McpServerEntry {
         transport: McpTransport::Sse,
         url: Some("https://stream.example.com/events".into()),
@@ -629,6 +712,21 @@ trust_level = "trusted"
         !config.mcp_servers["legacy-sse"]
             .agents
             .contains(&AgentId::Pi)
+    );
+    assert!(
+        config.mcp_servers["legacy-sse"]
+            .agents
+            .contains(&AgentId::KimiCli)
+    );
+    let kimi_sse_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&kimi_cfg).unwrap()).unwrap();
+    assert_eq!(
+        kimi_sse_json["mcpServers"]["legacy-sse"]["transport"].as_str(),
+        Some("sse")
+    );
+    assert_eq!(
+        kimi_sse_json["mcpServers"]["legacy-sse"]["enabled"].as_bool(),
+        Some(true)
     );
     assert!(
         config.mcp_servers["legacy-sse"]
@@ -10125,6 +10223,13 @@ fn flow_compile_worker_profiles_gemini_triple_quotes_and_invalid_level() {
             v["data"]["content"].as_str().unwrap().contains(chain),
             "{id} missing chain `{chain}`"
         );
+        assert_eq!(
+            v["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("不得跳过终验门禁"),
+            id == "worker-lite"
+        );
     }
 
     let mut qdef = flow_compile_test_def(true);
@@ -10288,4 +10393,422 @@ fn flow_compile_rejects_invalid_args_and_preserves_legacy_flow_enable() {
         legacy_target.is_file(),
         "flow compile must not unmount legacy entry"
     );
+}
+
+#[test]
+fn flow_run_pins_gate_and_supports_explicit_legacy_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = root.join(".agents/workflows");
+    fs::create_dir_all(&store).unwrap();
+    let live = store.join("worker-lite.toml");
+    let original = root.join("original.toml");
+    let v1 = r#"id="worker-lite"
+name="Lite"
+description="pin test"
+[[stages]]
+id="check"
+title="Check"
+kind="verify"
+instruction="original"
+outputs=[]
+check_command="exit 0"
+"#;
+    fs::write(&live, v1).unwrap();
+    fs::write(&original, v1).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_preen"))
+            .current_dir(root)
+            .env("PREEN_HOME_DIR", root)
+            .env("PREEN_CONFIG_DIR", root.join("config"))
+            .env("PREEN_DATA_DIR", root.join("data"))
+            .arg("flow")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let start = |slug: &str| ok(&["start", "worker-lite", "--slug", slug, "--task", "upgrade"]);
+    let hash = start("old")["definition_hash"].as_str().unwrap().to_owned();
+    start("legacy");
+    let state = root.join(".preen/flow/legacy/state.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("definition_hash");
+    fs::write(&state, legacy.to_string()).unwrap();
+    fs::write(
+        &live,
+        v1.replace("original", "upgraded")
+            .replace("outputs=[]", r#"outputs=["tasks.json"]"#),
+    )
+    .unwrap();
+    assert_ne!(start("new")["definition_hash"], hash);
+    assert_eq!(ok(&["next", "new"])["status"], "blocked_gate");
+    assert_eq!(ok(&["status", "old"])["definition_hash"], hash);
+    assert_eq!(ok(&["prompt", "old"])["rendered_instruction"], "original");
+    assert!(
+        !run(&["pin", "old", "--from", live.to_str().unwrap()])
+            .status
+            .success()
+    );
+    fs::remove_file(&live).unwrap();
+    let ctx = ok(&[
+        "context",
+        "--workflow",
+        "worker-lite",
+        "--stage",
+        "check",
+        "--slug",
+        "old",
+        "--audience",
+        "host",
+    ]);
+    assert_eq!(ctx["data"]["definition_hash"], hash);
+    assert!(
+        ok(&["status", "old"])["execution_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("重复构建")
+    );
+    assert_eq!(ok(&["next", "old"])["status"], "completed");
+    assert!(!run(&["next", "legacy"]).status.success());
+    let pin = ["pin", "legacy", "--from", "original.toml"];
+    assert_eq!(ok(&pin)["definition_hash"], hash);
+    let cache = root
+        .join("data/flow-definitions")
+        .join(format!("{hash}.json"));
+    let raw = fs::read_to_string(&cache).unwrap();
+    fs::write(&cache, raw.replace("exit 0", "exit 1")).unwrap();
+    assert!(!run(&["next", "legacy"]).status.success());
+    fs::remove_file(cache).unwrap();
+    assert!(!run(&["status", "legacy"]).status.success());
+    ok(&pin);
+    assert_eq!(ok(&["next", "legacy"])["status"], "completed");
+}
+
+#[test]
+fn kimi_cli_end_to_end_mcp_skills_and_flow_lifecycle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let proj_dir = tmp.path().join("proj");
+    let kimi_dir = home.join(".kimi-code");
+    let kimi_cfg = kimi_dir.join("mcp.json");
+    let kimi_user_skill = kimi_dir.join("skills").join("user-kimi");
+    let kimi_proj_skill = proj_dir.join(".kimi-code").join("skills").join("proj-kimi");
+    fs::create_dir_all(&kimi_user_skill).unwrap();
+    fs::create_dir_all(&kimi_proj_skill).unwrap();
+    fs::write(
+        &kimi_cfg,
+        r#"{
+  "mcpServers": {
+    "linear": {
+      "url": "https://mcp.linear.app/mcp",
+      "transport": "http",
+      "auth": "oauth",
+      "bearerTokenEnvVar": "LINEAR_TOKEN",
+      "headers": { "X-Literal": "${RAW_KEEP}" },
+      "enabled": true,
+      "startupTimeoutMs": 12000
+    },
+    "off-server": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["off.js"],
+      "enabled": false
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        kimi_user_skill.join("SKILL.md"),
+        "---\nname: user-kimi\ndescription: User Kimi skill\n---\n# User\n",
+    )
+    .unwrap();
+    fs::write(
+        kimi_proj_skill.join("SKILL.md"),
+        "---\nname: proj-kimi\ndescription: Project Kimi skill\n---\n# Project\n",
+    )
+    .unwrap();
+
+    // Verify project workspace `.kimi-code/skills` discovery through skill_catalog
+    let paths = PreenPaths::for_root(tmp.path());
+    let mut reg_cfg = PreenConfig::default();
+    reg_cfg
+        .add_skill_source(
+            &paths,
+            proj_dir.to_str().unwrap(),
+            Some("Kimi Proj"),
+            SkillSourceDirKind::ProjectWorkspace,
+            true,
+            2,
+        )
+        .unwrap();
+    let catalog = build_skill_catalog(&paths, &reg_cfg.skills, &reg_cfg.skill_sources);
+    assert!(catalog.skills.iter().any(|s| s.id == "user-kimi"));
+    assert!(catalog.skills.iter().any(|s| s.id == "proj-kimi"));
+
+    let bin = env!("CARGO_BIN_EXE_preen");
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("PREEN_HOME_DIR", &home)
+            .env("PREEN_CONFIG_DIR", &cfg_dir)
+            .env("PREEN_DATA_DIR", &data_dir)
+            .output()
+            .expect("run preen cli")
+    };
+
+    // 1. Scan using alias `kimi-code-cli` and import MCP + user skill
+    let scan = run_cli(&["scan", "--agent", "kimi-code-cli", "--import", "--json"]);
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let scan_val: serde_json::Value = serde_json::from_slice(&scan.stdout).unwrap();
+    assert_eq!(scan_val["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(scan_val["agents"][0]["agent"].as_str(), Some("kimi-cli"));
+
+    // 2. Add HTTP + stdio MCPs via aliases `kimi` / `kimi-code`, verify schema & SSE rejection
+    let add_http = run_cli(&[
+        "mcp",
+        "add",
+        "context7",
+        "--transport",
+        "http",
+        "--url",
+        "https://mcp.context7.com/mcp",
+        "--header",
+        "Authorization=Bearer ${env:CTX7_KEY}",
+        "--agent",
+        "kimi",
+        "--json",
+    ]);
+    assert!(
+        add_http.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_http.stderr)
+    );
+    let add_stdio = run_cli(&[
+        "mcp",
+        "add",
+        "time-mcp",
+        "--transport",
+        "stdio",
+        "--command",
+        "uvx",
+        "--args",
+        "mcp-server-time",
+        "--env",
+        "TZ=UTC",
+        "--agent",
+        "kimi-code",
+        "--json",
+    ]);
+    assert!(
+        add_stdio.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_stdio.stderr)
+    );
+    let kimi_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&kimi_cfg).unwrap()).unwrap();
+    assert_eq!(
+        kimi_json["mcpServers"]["linear"]["auth"].as_str(),
+        Some("oauth")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["linear"]["bearerTokenEnvVar"].as_str(),
+        Some("LINEAR_TOKEN")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["linear"]["startupTimeoutMs"].as_i64(),
+        Some(12000)
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["context7"]["transport"].as_str(),
+        Some("http")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["context7"]["enabled"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["context7"]["headers"]["Authorization"].as_str(),
+        Some("Bearer ${env:CTX7_KEY}")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["time-mcp"]["transport"].as_str(),
+        Some("stdio")
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["time-mcp"]["enabled"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        kimi_json["mcpServers"]["time-mcp"]["command"].as_str(),
+        Some("uvx")
+    );
+    assert!(kimi_json["mcpServers"]["time-mcp"].get("type").is_none());
+
+    // SSE is supported natively in Kimi Code 2.11.1
+    let add_sse = run_cli(&[
+        "mcp",
+        "add",
+        "sse-stream",
+        "--transport",
+        "sse",
+        "--url",
+        "https://stream.example.com/sse",
+        "--agent",
+        "kimi-code",
+        "--json",
+    ]);
+    assert!(
+        add_sse.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_sse.stderr)
+    );
+    let kimi_sse_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&kimi_cfg).unwrap()).unwrap();
+    assert_eq!(
+        kimi_sse_json["mcpServers"]["sse-stream"]["transport"].as_str(),
+        Some("sse")
+    );
+    assert_eq!(
+        kimi_sse_json["mcpServers"]["sse-stream"]["enabled"].as_bool(),
+        Some(true)
+    );
+
+    // 3. Skill create, mount & disable
+    let skill_new = run_cli(&[
+        "skill",
+        "new",
+        "kimi-guide",
+        "--description",
+        "Kimi CLI guide",
+        "--body",
+        "# Kimi Guide\nUse kimi cleanly.",
+        "--agent",
+        "kimi",
+        "--json",
+    ]);
+    assert!(
+        skill_new.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skill_new.stderr)
+    );
+    assert!(kimi_dir.join("skills/kimi-guide/SKILL.md").is_file());
+    let skill_dis = run_cli(&[
+        "skill",
+        "disable",
+        "kimi-guide",
+        "--agent",
+        "kimi-cli",
+        "--json",
+    ]);
+    assert!(skill_dis.status.success());
+    assert!(!kimi_dir.join("skills/kimi-guide").exists());
+
+    // 4. Flow compile (compact & full), enable (mount) & disable (remove)
+    let wf_dir = home.join(".agents").join("workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let wf_path = wf_dir.join("kimi-check.toml");
+    fs::write(
+        &wf_path,
+        r#"
+id = "kimi-check"
+name = "Kimi Check"
+description = "Kimi workflow test"
+[[stages]]
+id = "plan"
+title = "Plan"
+kind = "task"
+instruction = "Inspect repository"
+outputs = []
+"#,
+    )
+    .unwrap();
+
+    let compact = run_cli(&[
+        "flow",
+        "compile",
+        "--workflow",
+        "kimi-check",
+        "--agent",
+        "kimi-cli",
+        "--level",
+        "compact",
+        "--json",
+    ]);
+    assert!(
+        compact.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compact.stderr)
+    );
+    let compact_val: serde_json::Value = serde_json::from_slice(&compact.stdout).unwrap();
+    let compact_body = compact_val["data"]["content"]
+        .as_str()
+        .expect("flow compile compact content");
+    assert!(compact_body.contains("name: flow-kimi-check"));
+    assert!(compact_body.contains("disable-model-invocation: true"));
+
+    let full = run_cli(&[
+        "flow",
+        "compile",
+        "--workflow",
+        "kimi-check",
+        "--agent",
+        "kimi-cli",
+        "--level",
+        "full",
+        "--json",
+    ]);
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full_val: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
+    let full_body = full_val["data"]["content"]
+        .as_str()
+        .expect("flow compile full content");
+    assert!(full_body.contains("name: flow-kimi-check"));
+    assert!(full_body.contains("disable-model-invocation: true"));
+
+    let flow_en = run_cli(&["flow", "enable", "kimi-check", "--agent", "kimi", "--json"]);
+    assert!(
+        flow_en.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flow_en.stderr)
+    );
+    let mounted_skill = kimi_dir.join("skills/flow-kimi-check/SKILL.md");
+    assert!(mounted_skill.is_file());
+    let mounted_body = fs::read_to_string(&mounted_skill).unwrap();
+    assert!(mounted_body.contains("disable-model-invocation: true"));
+
+    let flow_dis = run_cli(&[
+        "flow",
+        "disable",
+        "kimi-check",
+        "--agent",
+        "kimi-code-cli",
+        "--json",
+    ]);
+    assert!(
+        flow_dis.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flow_dis.stderr)
+    );
+    assert!(!mounted_skill.exists());
 }

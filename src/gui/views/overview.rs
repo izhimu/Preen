@@ -1,6 +1,6 @@
 //! View 1: Overview (`总览`) — Amethyst-glow Auto-Configure Hero, flat optical-aligned KPI strip,
 //! First-Run Onboarding strip, Detected-first 2-column AI Client cards (with drift/parse/token
-//! health), and collapsible Other Supported Clients grid scaling cleanly to all 16 adapters.
+//! health), and collapsible Other Supported Clients grid scaling cleanly to all 17 adapters.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
 use perch_ui::{
@@ -153,7 +153,7 @@ impl PreenAppView {
             )
             .child(inline_kpi_strip(p, &metrics));
 
-        // Partition detected vs undetected clients so all 16 clients remain crisp and scannable
+        // Partition detected vs undetected clients so all 17 clients remain crisp and scannable
         let detected_summaries: Vec<AgentScanSummary> = self
             .runtime
             .scan_report

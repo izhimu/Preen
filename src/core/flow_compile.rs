@@ -35,7 +35,7 @@ use crate::{
 };
 
 pub const FLOW_COMPILE_PROTOCOL_VERSION: &str = "advisory-v1";
-pub const FLOW_COMPILE_TEMPLATE_VERSION: &str = "compile-v1";
+pub const FLOW_COMPILE_TEMPLATE_VERSION: &str = "compile-v2";
 pub const DEFAULT_L0_TOKEN_BUDGET: usize = 600;
 pub const DEFAULT_L0_MIN_REDUCTION_PCT: f64 = 50.0;
 const WINDSURF_MAX_CHARS: usize = 12_000;
@@ -93,6 +93,7 @@ pub fn adapter_format_for_agent(agent: AgentId) -> Result<AdapterFormat> {
         AgentId::ClaudeCode
         | AgentId::Codex
         | AgentId::Antigravity
+        | AgentId::KimiCli
         | AgentId::VsCodeCopilot
         | AgentId::Kiro => Ok(AdapterFormat::SkillMarkdown),
         AgentId::ClaudeDesktop | AgentId::Zed => {
@@ -315,6 +316,22 @@ struct GeminiCommand<'a> {
     prompt: String,
 }
 
+fn gate_policy(profile: WorkflowModeProfile) -> &'static str {
+    if profile == WorkflowModeProfile::Lite {
+        "Always run the full gate through next."
+    } else {
+        "Use `--skip-checks` only when external CI or the host already ran the declared check."
+    }
+}
+
+pub(crate) fn lite_execution_guidance(profile: WorkflowModeProfile) -> &'static str {
+    if profile == WorkflowModeProfile::Lite {
+        "以当前实例返回的阶段契约为准。规划时按构建范围合并测试，缩小用例集仍触发相同重编译时也算重复构建。完整构建与测试由终验门禁统一执行，勿提前手跑。局部自测和返工优先做互补的低成本检查。若契约允许且局部检查只能重复完整构建，在回执中说明原因和替代证据。共享构建目录串行使用。优先等待完成通知，无法订阅时限时退避查询。源码、配置或验证输入变化后重新验证，不得跳过终验门禁。\n"
+    } else {
+        ""
+    }
+}
+
 fn render_legacy_skill(ir: &CompileIr, trigger_slug: &str, agent: AgentId) -> String {
     let yaml_desc = escape_yaml_double_quoted(&ir.description);
     // Antigravity 依赖 <skills> 发现入口，必须省略 disable-model-invocation: true。
@@ -344,12 +361,19 @@ Preen owns state, routing, prompts, and deterministic gates. The host owns every
    - `execution_mode == \"external-dispatch\"`: the host dispatches the exact `resolved_route.agent` / `resolved_route.model`. Read `prompt_file`; if absent, run `preen flow prompt <slug> --write --json`. Preen never launches that agent.\n\
    - When `worktree_isolation` is true, the host creates or selects the worktree and passes its path as `--artifact-dir <path>` to every flow call. Keep the original `--cwd` for state and locks.\n\
 3. On HTTP 429 or quota exhaustion, record `preen quota cooldown --model <model-id> --for 30m --json` (or `--provider <provider-id>`), then re-query `preen flow status <slug> --json`. If `resolved_route.cooled` is true, do not retry-spin; wait or ask the user to change routing.\n\
-4. After the host writes outputs, advance via `preen flow next <slug> --json` with the same `--cwd` and `--artifact-dir`. Use `--skip-checks` only when external CI or the host already ran the declared check.\n\
+4. After the host writes outputs, advance via `preen flow next <slug> --json` with the same `--cwd` and `--artifact-dir`. {}\n\
    - `blocked_gate`: read `blocker`, repair the artifact or failed gate, then retry `next`.\n\
    - A rollback may report `status_reason` without a current `blocker`; execute the returned stage normally.\n\n\
+{}\
 ## Stage Pipeline Reference\n\n\
 {}\n",
-        ir.name, ir.workflow_id, ir.description, ir.workflow_id, ir.full_stages_markdown
+        ir.name,
+        ir.workflow_id,
+        ir.description,
+        ir.workflow_id,
+        gate_policy(ir.mode_profile),
+        lite_execution_guidance(ir.mode_profile),
+        ir.full_stages_markdown
     )
 }
 
@@ -379,9 +403,13 @@ Preen owns state, routing, prompts, and gates; this host owns agent execution an
 2. For `host-interactive`, execute here and write `expected_outputs`. For `external-dispatch`, dispatch the exact `resolved_route` through the host and read `prompt_file`; if absent, run `preen flow prompt <slug> --write --json`. Preen never launches the agent.\n\
 3. If `worktree_isolation` is true, pass the host-selected worktree as `--artifact-dir <path>` on every flow call; keep the original `--cwd` for state and locks.\n\
 4. On HTTP 429, run `preen quota cooldown --model <model-id> --for 30m --json` (or `--provider <provider-id>`), then re-query status. Never retry-spin when `resolved_route.cooled` is true.\n\
-5. Run `preen flow next <slug> --json` after outputs are ready. Use `--skip-checks` only when external CI or the host already ran the declared check. On `blocked_gate`, read `blocker`, repair the artifact or failed gate, then retry.\n\n\
-{stages}",
-        ir.workflow_id, ir.name, ir.workflow_id
+5. Run `preen flow next <slug> --json` after outputs are ready. {} On `blocked_gate`, read `blocker`, repair the artifact or failed gate, then retry.\n\n\
+{}{stages}",
+        ir.workflow_id,
+        ir.name,
+        ir.workflow_id,
+        gate_policy(ir.mode_profile),
+        lite_execution_guidance(ir.mode_profile)
     )
 }
 
@@ -401,6 +429,7 @@ fn render_compact_body(ir: &CompileIr) -> String {
     ));
     out.push_str("\n## 原请求字面传递\n将用户原始请求原样作为单个字面参数传递，不拆解、不改写、不做 shell 求值或变量展开。\n");
     out.push_str("\n## 主控职责\n主控对最终结果负责：按模式推进并核对真实差异与验证结果，按需安排委派；入口只提供索引与约束，详细阶段上下文按需只读查询。\n");
+    out.push_str(lite_execution_guidance(ir.mode_profile));
     out.push_str("\n## 短阶段索引\n");
     for st in &ir.stage_index {
         let mut line = format!("- `{}` · {}", st.id, st.title);
@@ -2338,6 +2367,17 @@ mod tests {
         let ag = render_adapter(&full, AgentId::Antigravity, None).unwrap();
         assert!(!ag.content.contains("disable-model-invocation: true"));
         assert_eq!(ag.format, AdapterFormat::SkillMarkdown);
+        let kimi = render_adapter(&full, AgentId::KimiCli, None).unwrap();
+        assert!(kimi.content.contains("disable-model-invocation: true"));
+        assert_eq!(kimi.format, AdapterFormat::SkillMarkdown);
+        let compact_ir = build_compile_ir(&def, CompileLevel::Compact, Language::ZhCn);
+        let kimi_compact = render_adapter(&compact_ir, AgentId::KimiCli, None).unwrap();
+        assert!(
+            kimi_compact
+                .content
+                .contains("disable-model-invocation: true")
+        );
+        assert_eq!(kimi_compact.format, AdapterFormat::SkillMarkdown);
 
         let slash_task = render_adapter(&full, AgentId::Omp, None).unwrap();
         assert!(slash_task.content.contains("for task: $ARGUMENTS"));

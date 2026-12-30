@@ -32,7 +32,7 @@ pub struct AgentCapabilities {
     pub supports_universal_skills: bool,
 }
 
-/// Supported local AI coding Agents managed by Preen (16 mainstream clients).
+/// Supported local AI coding Agents managed by Preen (17 mainstream clients).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum AgentId {
     #[serde(rename = "claude-code")]
@@ -55,6 +55,8 @@ pub enum AgentId {
     Cline,
     #[serde(rename = "antigravity")]
     Antigravity,
+    #[serde(rename = "kimi-cli")]
+    KimiCli,
     #[serde(rename = "claude-desktop")]
     ClaudeDesktop,
     #[serde(rename = "vscode-copilot")]
@@ -70,7 +72,7 @@ pub enum AgentId {
 }
 
 impl AgentId {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::GeminiCli,
@@ -81,6 +83,7 @@ impl AgentId {
         Self::Pi,
         Self::Cline,
         Self::Antigravity,
+        Self::KimiCli,
         Self::ClaudeDesktop,
         Self::VsCodeCopilot,
         Self::RooCode,
@@ -101,6 +104,7 @@ impl AgentId {
             Self::Pi => "pi",
             Self::Cline => "cline",
             Self::Antigravity => "antigravity",
+            Self::KimiCli => "kimi-cli",
             Self::ClaudeDesktop => "claude-desktop",
             Self::VsCodeCopilot => "vscode-copilot",
             Self::RooCode => "roo-code",
@@ -122,6 +126,7 @@ impl AgentId {
             Self::Pi => "pi",
             Self::Cline => "cline",
             Self::Antigravity => "antigravity",
+            Self::KimiCli => "kimi",
             Self::ClaudeDesktop => "claude-desktop",
             Self::VsCodeCopilot => "vscode",
             Self::RooCode => "roo",
@@ -143,6 +148,7 @@ impl AgentId {
             Self::Pi => "Pi Coding Agent",
             Self::Cline => "Cline",
             Self::Antigravity => "Antigravity",
+            Self::KimiCli => "Kimi Code CLI",
             Self::ClaudeDesktop => "Claude Desktop",
             Self::VsCodeCopilot => "VS Code / Copilot",
             Self::RooCode => "Roo Code",
@@ -164,6 +170,7 @@ impl AgentId {
             Self::Pi => "~/.pi/agent/mcp.json · ~/.pi/agent/skills/",
             Self::Cline => "IDE cline_mcp_settings.json · ~/.cline/skills/",
             Self::Antigravity => "~/.gemini/antigravity/mcp_config.json · skills/",
+            Self::KimiCli => "~/.kimi-code/mcp.json · ~/.kimi-code/skills/",
             Self::ClaudeDesktop => "Claude/claude_desktop_config.json (MCP only)",
             Self::VsCodeCopilot => "Code/User/mcp.json · ~/.copilot/skills/",
             Self::RooCode => "IDE roo-cline mcp_settings.json · ~/.roo/skills/",
@@ -245,6 +252,13 @@ impl AgentId {
                 supports_sse: false,
                 supports_universal_skills: true,
             },
+            Self::KimiCli => AgentCapabilities {
+                supports_mcp: true,
+                supports_skills: true,
+                supports_http: true,
+                supports_sse: true,
+                supports_universal_skills: true,
+            },
             Self::ClaudeDesktop => AgentCapabilities {
                 supports_mcp: true,
                 supports_skills: false,
@@ -321,7 +335,7 @@ impl AgentId {
         }
         if set.is_empty() {
             bail!(
-                "请至少指定一个目标 Agent（claude, codex, gemini, cursor, windsurf, opencode, omp, pi, cline, antigravity, claude-desktop, vscode, roo, zed, trae, kiro 或 all）"
+                "请至少指定一个目标 Agent（claude, codex, gemini, cursor, windsurf, opencode, omp, pi, cline, antigravity, kimi, claude-desktop, vscode, roo, zed, trae, kiro 或 all）"
             );
         }
         Ok(set)
@@ -389,6 +403,7 @@ impl FromStr for AgentId {
             "pi" | "pi-coding-agent" | "pi-agent" => Ok(Self::Pi),
             "cline" | "claude-dev" => Ok(Self::Cline),
             "antigravity" | "agy" => Ok(Self::Antigravity),
+            "kimi" | "kimi-cli" | "kimi-code" | "kimi-code-cli" => Ok(Self::KimiCli),
             "claude-desktop" | "claudedesktop" | "claude_desktop" => Ok(Self::ClaudeDesktop),
             "vscode" | "vscode-copilot" | "copilot" | "github-copilot" | "vs-code" => {
                 Ok(Self::VsCodeCopilot)
@@ -398,7 +413,7 @@ impl FromStr for AgentId {
             "trae" => Ok(Self::Trae),
             "kiro" => Ok(Self::Kiro),
             other => bail!(
-                "不支持的 Agent 标识 `{other}`（可选：claude-code, codex, gemini-cli, cursor, windsurf, opencode, omp, pi, cline, antigravity, claude-desktop, vscode-copilot, roo-code, zed, trae, kiro）"
+                "不支持的 Agent 标识 `{other}`（可选：claude-code, codex, gemini-cli, cursor, windsurf, opencode, omp, pi, cline, antigravity, kimi-cli, claude-desktop, vscode-copilot, roo-code, zed, trae, kiro）"
             ),
         }
     }
@@ -989,11 +1004,15 @@ mod tests {
 
     #[test]
     fn agent_capabilities_and_detected_list_parsing() {
-        assert_eq!(AgentId::ALL.len(), 16);
+        assert_eq!(AgentId::ALL.len(), 17);
         assert!(!AgentId::ClaudeDesktop.supports_skills());
         assert!(!AgentId::Zed.supports_skills());
         assert!(!AgentId::Codex.supports_sse());
         assert!(!AgentId::Antigravity.supports_sse());
+        assert!(AgentId::KimiCli.supports_sse());
+        assert!(AgentId::KimiCli.supports_http());
+        assert!(AgentId::KimiCli.supports_skills());
+        assert!(AgentId::KimiCli.supports_universal_skills());
         assert!(!AgentId::Pi.supports_sse());
         assert!(AgentId::Omp.supports_sse());
         assert!(AgentId::Omp.supports_skills());
@@ -1002,6 +1021,15 @@ mod tests {
         assert!(AgentId::RooCode.supports_mcp());
         assert_eq!("oh-my-pi".parse::<AgentId>().unwrap(), AgentId::Omp);
         assert_eq!("pi-coding-agent".parse::<AgentId>().unwrap(), AgentId::Pi);
+        assert_eq!("kimi".parse::<AgentId>().unwrap(), AgentId::KimiCli);
+        assert_eq!("kimi-cli".parse::<AgentId>().unwrap(), AgentId::KimiCli);
+        assert_eq!("kimi-code".parse::<AgentId>().unwrap(), AgentId::KimiCli);
+        assert_eq!(
+            "kimi-code-cli".parse::<AgentId>().unwrap(),
+            AgentId::KimiCli
+        );
+        assert_eq!(AgentId::KimiCli.as_str(), "kimi-cli");
+        assert_eq!(AgentId::KimiCli.short_alias(), "kimi");
 
         let detected: BTreeSet<AgentId> =
             [AgentId::ClaudeCode, AgentId::Cursor].into_iter().collect();

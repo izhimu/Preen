@@ -933,6 +933,7 @@ pub fn resolve_role_route(
         ManagedAgentId::Antigravity,
         ManagedAgentId::OpenCode,
         ManagedAgentId::GeminiCli,
+        ManagedAgentId::KimiCli,
         ManagedAgentId::Pi,
     ];
     let is_cli_actively_cooled = |cli: ManagedAgentId| -> bool {

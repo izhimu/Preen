@@ -570,8 +570,8 @@ impl PreenAppView {
                             "Scan CLI & Desktop AI Agent Binaries and Data",
                         ),
                         loc.tr(
-                            "支持 Claude Code、Codex、Gemini、OpenCode、Pi、OMP、OpenClaw 等 21 款主流 Agent 的检出、卸载与分级缓存清理。",
-                            "Inspect binaries, uninstallation, and safe storage cleanup across 21 mainstream coding agents.",
+                            "支持 Claude Code、Codex、Gemini、Kimi Code CLI、OpenCode、Pi、OMP、OpenClaw 等 22 款主流 Agent 的检出、卸载与分级缓存清理。",
+                            "Inspect binaries, uninstallation, and safe storage cleanup across 22 mainstream coding agents.",
                         ),
                     ))
                     .into_any_element(),

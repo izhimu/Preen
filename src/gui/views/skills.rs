@@ -1,7 +1,7 @@
 //! View 2: Skills Studio — Zero-render-I/O cached catalog (`SkillCatalogSnapshot`), left `286px`
 //! searchable 2-line list with source & client filters + Skill Directories trigger, and right
 //! detail workbench featuring Universal `~/.agents/skills` switch, 1-click Apply to All Detected
-//! / Disable All, Detected-first collapsible 16-client matrix, Adopt External Skill CTAs,
+//! / Disable All, Detected-first collapsible 17-client matrix, Adopt External Skill CTAs,
 //! categorized package files (`scripts/`/`references/`/`assets/`), and expandable `SKILL.md`.
 
 use std::collections::BTreeSet;
@@ -328,8 +328,8 @@ impl PreenAppView {
                         IconName::FileText,
                         loc.tr("集中管理主流目录与 Git SKILL.md 技能包", "Manage Mainstream & Git SKILL.md Packages"),
                         loc.tr(
-                            "支持自动扫描 ~/.agents/skills、16 款主流客户端与自定义文件夹，并一键挂载至全部已检出客户端。",
-                            "Scan ~/.agents/skills, 16 AI clients, and custom folders — adopt or mount across detected clients in 1 click.",
+                            "支持自动扫描 ~/.agents/skills、17 款主流客户端与自定义文件夹，并一键挂载至全部已检出客户端。",
+                            "Scan ~/.agents/skills, 17 AI clients, and custom folders — adopt or mount across detected clients in 1 click.",
                         ),
                     ))
                     .child(

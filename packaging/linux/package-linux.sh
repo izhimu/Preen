@@ -90,9 +90,9 @@ Maintainer: Haoran <haoran@izhimu.cn>
 Homepage: https://github.com/izhimu/Preen
 Installed-Size: $installed_size
 Depends: ${dependencies#shlibs:Depends=}, apt, pkexec | policykit-1, fontconfig, ca-certificates, hicolor-icon-theme, libvulkan1, libwayland-client0
-Description: Local AI Skills, MCP servers, 21-Agent lifecycle, quota router, and workflow manager
- Preen manages local SKILL.md skill packages, MCP server configurations, 21 AI agents,
- live provider quota pools, and deterministic Stage DAG workflows across 16 coding clients.
+Description: Local AI Skills, MCP servers, 22-Agent lifecycle, quota router, and workflow manager
+ Preen manages local SKILL.md skill packages, MCP server configurations, 22 AI agents,
+ live provider quota pools, and deterministic Stage DAG workflows across 17 coding clients.
 EOF
     dpkg-deb --root-owner-group -Zxz --build "$root" "$stage/$name"
     mv -- "$stage/$name" "$dest/$name"

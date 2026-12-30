@@ -2,7 +2,7 @@
 //!
 //! Scans mainstream CLI and Desktop/IDE coding agents (Claude Code, Codex, Gemini CLI, OpenCode,
 //! Pi, Oh My Pi `omp`, OpenClaw, Qwen Code, Goose, Aider, Factory Droid, Amp, Crush, Kiro,
-//! Antigravity, Cursor, Windsurf, Claude Desktop, Trae, Zed, VS Code) across both executable
+//! Kimi Code CLI, Antigravity, Cursor, Windsurf, Claude Desktop, Trae, Zed, VS Code) across both executable
 //! search paths (`PATH` + GUI-missed user shims like `~/.local/bin`, `~/.bun/bin`,
 //! `~/.npm-global/bin`, `fnm`, `nvm`, `pnpm`, `cargo`, Homebrew) and user state/config/cache
 //! directories.
@@ -49,7 +49,7 @@ impl HostOs {
     }
 }
 
-/// Canonical catalog of 21 mainstream CLI and Desktop/IDE AI agents managed by Preen.
+/// Canonical catalog of 22 mainstream CLI and Desktop/IDE AI agents managed by Preen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManagedAgentId {
@@ -67,6 +67,7 @@ pub enum ManagedAgentId {
     Amp,
     Crush,
     KiroCli,
+    KimiCli,
     Antigravity,
     Cursor,
     Windsurf,
@@ -92,6 +93,7 @@ impl ManagedAgentId {
         Self::Amp,
         Self::Crush,
         Self::KiroCli,
+        Self::KimiCli,
         Self::Antigravity,
         Self::Cursor,
         Self::Windsurf,
@@ -117,6 +119,7 @@ impl ManagedAgentId {
             Self::Amp => "amp",
             Self::Crush => "crush",
             Self::KiroCli => "kiro-cli",
+            Self::KimiCli => "kimi-cli",
             Self::Antigravity => "antigravity",
             Self::Cursor => "cursor",
             Self::Windsurf => "windsurf",
@@ -150,6 +153,7 @@ impl ManagedAgentId {
             "amp" => Some(Self::Amp),
             "crush" => Some(Self::Crush),
             "kiro-cli" | "kiro" => Some(Self::KiroCli),
+            "kimi" | "kimi-cli" | "kimi-code" | "kimi-code-cli" => Some(Self::KimiCli),
             "agy" | "antigravity" => Some(Self::Antigravity),
             "cursor" => Some(Self::Cursor),
             "windsurf" => Some(Self::Windsurf),
@@ -177,6 +181,7 @@ impl ManagedAgentId {
             Self::Amp => "Amp",
             Self::Crush => "Crush",
             Self::KiroCli => "Kiro CLI",
+            Self::KimiCli => "Kimi Code CLI",
             Self::Antigravity => "Antigravity",
             Self::Cursor => "Cursor",
             Self::Windsurf => "Windsurf",
@@ -204,6 +209,7 @@ impl ManagedAgentId {
                 | Self::Amp
                 | Self::Crush
                 | Self::KiroCli
+                | Self::KimiCli
                 | Self::Antigravity
         )
     }
@@ -217,6 +223,7 @@ impl ManagedAgentId {
             Self::Omp => Some(AgentId::Omp),
             Self::Pi => Some(AgentId::Pi),
             Self::KiroCli => Some(AgentId::Kiro),
+            Self::KimiCli => Some(AgentId::KimiCli),
             Self::Antigravity => Some(AgentId::Antigravity),
             Self::Cursor => Some(AgentId::Cursor),
             Self::Windsurf => Some(AgentId::Windsurf),
@@ -292,6 +299,10 @@ impl ManagedAgentId {
                 "AWS Kiro 规范驱动终端 AI 开发代理。",
                 "AWS Kiro spec-driven terminal AI development agent.",
             ),
+            Self::KimiCli => loc.tr(
+                "Moonshot Kimi Code CLI 2.x 终端编程代理（npm @moonshot-ai/kimi-code 或原生 ~/.kimi-code/bin/kimi；数据位于 KIMI_CODE_HOME）。",
+                "Moonshot Kimi Code CLI 2.x terminal coding agent (npm @moonshot-ai/kimi-code or native ~/.kimi-code/bin/kimi; data in KIMI_CODE_HOME).",
+            ),
             Self::Antigravity => loc.tr(
                 "Google Antigravity 代理式开发环境与 agy 命令行工具。",
                 "Google Antigravity agentic IDE and agy CLI.",
@@ -339,6 +350,7 @@ impl ManagedAgentId {
             Self::Amp => &["amp"],
             Self::Crush => &["crush"],
             Self::KiroCli => &["kiro-cli", "kiro"],
+            Self::KimiCli => &["kimi"],
             Self::Antigravity => &["agy", "antigravity"],
             Self::Cursor => &["cursor"],
             Self::Windsurf => &["windsurf"],
@@ -355,6 +367,7 @@ impl ManagedAgentId {
             Self::Codex => Some("@openai/codex"),
             Self::GeminiCli => Some("@google/gemini-cli"),
             Self::OpenCode => Some("opencode-ai"),
+            Self::KimiCli => Some("@moonshot-ai/kimi-code"),
             Self::Pi => Some("@mariozechner/pi-coding-agent"),
             Self::Omp => Some("@oh-my-pi/pi-coding-agent"),
             Self::OpenClaw => Some("openclaw"),
@@ -616,6 +629,7 @@ pub fn collect_candidate_bin_dirs_for_os(paths: &PreenPaths, os: HostOs) -> Vec<
         ".npm-global/bin",
         ".local/share/pnpm",
         ".opencode/bin",
+        ".kimi-code/bin",
         ".cargo/bin",
         ".volta/bin",
         ".local/share/mise/shims",
@@ -763,7 +777,7 @@ fn sorted_subdirs_desc(root: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Scans all 21 managed agents for executables, install channels, user data directories, and sizes.
+/// Scans all 22 managed agents for executables, install channels, user data directories, and sizes.
 ///
 /// When `probe_versions` is `false`, performs a fast non-blocking filesystem metadata scan.
 /// When `probe_versions` is `true`, probes primary binary `--version` concurrently across threads.
@@ -983,6 +997,7 @@ fn supports_uninstall_via_channel(
                         | ManagedAgentId::Amp
                         | ManagedAgentId::Crush
                         | ManagedAgentId::KiroCli
+                        | ManagedAgentId::KimiCli
                 )
         }
         AgentInstallChannel::Cargo | AgentInstallChannel::SystemApp => false,
@@ -1160,6 +1175,7 @@ pub fn classify_install_channel(
         || combined.contains("/programs/openai/codex/")
         || combined.contains("/.local/share/claude/")
         || combined.contains("/.opencode/bin/")
+        || combined.contains("/.kimi-code/bin/")
         || combined.contains("/.local/bin/")
         || combined.contains("/appdata/local/omp/")
     {
@@ -2422,6 +2438,15 @@ fn inspect_agent_data_paths_for_os(
                 ],
             );
         }
+        ManagedAgentId::KimiCli => {
+            // Respect KIMI_CODE_HOME (Kimi Code CLI 2.11.1 default: `~/.kimi-code`).
+            let default_root = home.join(".kimi-code");
+            let custom_home = paths
+                .env_override("KIMI_CODE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p != &default_root);
+            inspect_kimi_cli_data(home, custom_home.as_deref(), &mut roots, &mut entries);
+        }
         ManagedAgentId::Antigravity => {
             let agy_cli_root = home.join(".gemini/antigravity-cli");
             let agy_cfg_dir = home.join(".gemini/config");
@@ -2897,6 +2922,248 @@ fn push_os_desktop_ide_dirs(
     }
 }
 
+/// Inspects Kimi Code CLI 2.11.1 user data based on official `dist/main.mjs` paths:
+/// - Default (`KIMI_CODE_HOME` unset or `~/.kimi-code`): partitions `~/.kimi-code` so `cache/`,
+///   `logs/`, and `telemetry/` are slim-cleanable, `sessions/` and `user-history/` are optional,
+///   while `bin/` (native `kimi` + `rg`) and `worktrees/` are protected on `FullReset`.
+/// - Custom `KIMI_CODE_HOME`: NEVER adds the custom directory itself to `roots` (so even
+///   `FullReset` cannot delete it wholesale or touch unrelated sibling files).
+fn inspect_kimi_cli_data(
+    home: &Path,
+    custom_home: Option<&Path>,
+    roots: &mut Vec<PathBuf>,
+    entries: &mut Vec<AgentDataPathInfo>,
+) {
+    let default_root = home.join(".kimi-code");
+    let Some(kimi_home) = custom_home else {
+        if let Ok(meta) = fs::symlink_metadata(&default_root)
+            && crate::platform::is_link_or_junction(&meta)
+        {
+            entries.push(AgentDataPathInfo {
+                label_zh: "Kimi 配置目录 (~/.kimi-code 为软链，禁止穿透清理)".to_string(),
+                label_en: "Kimi Config (~/.kimi-code is a symlink, traversal disabled)".to_string(),
+                path: default_root,
+                category: AgentDataCategory::ConfigAndAuth,
+                exists: true,
+                is_file: false,
+                size_bytes: 0,
+                direct_cleanable: false,
+            });
+            return;
+        }
+        roots.push(default_root.clone());
+        push_partitioned_root(
+            entries,
+            &default_root,
+            "Kimi 配置、凭证与 Skills (~/.kimi-code)",
+            "Kimi Config, Credentials & Skills (~/.kimi-code)",
+            &[
+                ChildRule {
+                    rel: "cache",
+                    label_zh: "Kimi 缓存目录 (cache)",
+                    label_en: "Kimi Cache (cache)",
+                    category: AgentDataCategory::CacheAndLogs,
+                },
+                ChildRule {
+                    rel: "logs",
+                    label_zh: "Kimi 运行日志 (logs)",
+                    label_en: "Kimi Runtime Logs (logs)",
+                    category: AgentDataCategory::CacheAndLogs,
+                },
+                ChildRule {
+                    rel: "telemetry",
+                    label_zh: "Kimi 遥测缓存 (telemetry)",
+                    label_en: "Kimi Telemetry Cache (telemetry)",
+                    category: AgentDataCategory::CacheAndLogs,
+                },
+                ChildRule {
+                    rel: "sessions",
+                    label_zh: "Kimi 会话存档 (sessions)",
+                    label_en: "Kimi Session Archives (sessions)",
+                    category: AgentDataCategory::HistoryAndSessions,
+                },
+                ChildRule {
+                    rel: "user-history",
+                    label_zh: "命令与提示历史 (user-history)",
+                    label_en: "Prompt History (user-history)",
+                    category: AgentDataCategory::HistoryAndSessions,
+                },
+                ChildRule {
+                    rel: "bin",
+                    label_zh: "原生二进制与辅助工具 (bin，受保护)",
+                    label_en: "Native Binary & Helpers (bin, Protected)",
+                    category: AgentDataCategory::RuntimePackages,
+                },
+                ChildRule {
+                    rel: "worktrees",
+                    label_zh: "Git 工作树数据 (worktrees，受保护)",
+                    label_en: "Git Worktrees (worktrees, Protected)",
+                    category: AgentDataCategory::WorkspaceData,
+                },
+            ],
+        );
+        return;
+    };
+
+    // Guard against path traversal, home-root aliasing, and symlinked custom KIMI_CODE_HOME.
+    let has_parent_dir = kimi_home
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    let is_safe_custom_dir = !has_parent_dir
+        && kimi_home != home
+        && fs::symlink_metadata(kimi_home).is_ok_and(|meta| {
+            !crate::platform::is_link_or_junction(&meta)
+                && meta.is_dir()
+                && fs::canonicalize(kimi_home).ok() != fs::canonicalize(home).ok()
+        });
+    let mut config_bytes = 0u64;
+    let mut has_config = false;
+    let mut sub_entries = Vec::new();
+
+    if is_safe_custom_dir {
+        const CONFIG_AND_AUTH: &[&str] = &[
+            "config.toml",
+            "tui.toml",
+            "mcp.json",
+            "credentials",
+            "device_id",
+            "business-ids.json",
+            "region.json",
+            "skills",
+            "themes",
+            "database",
+            "store",
+            "blobs",
+            "locks",
+            "server",
+            "projects.json",
+            "experimental-migrations.json",
+        ];
+        const CACHE_AND_LOGS: &[(&str, &str, &str)] = &[
+            ("cache", "Kimi 缓存目录 (cache)", "Kimi Cache (cache)"),
+            ("logs", "Kimi 运行日志 (logs)", "Kimi Runtime Logs (logs)"),
+            (
+                "telemetry",
+                "Kimi 遥测缓存 (telemetry)",
+                "Kimi Telemetry Cache (telemetry)",
+            ),
+        ];
+        const SESSIONS: &[(&str, &str, &str)] = &[
+            (
+                "sessions",
+                "Kimi 会话存档 (sessions)",
+                "Kimi Session Archives (sessions)",
+            ),
+            (
+                "user-history",
+                "命令与提示历史 (user-history)",
+                "Prompt History (user-history)",
+            ),
+        ];
+        const PROTECTED: &[(&str, &str, &str, AgentDataCategory)] = &[
+            (
+                "bin",
+                "原生二进制与辅助工具 (bin，受保护)",
+                "Native Binary & Helpers (bin, Protected)",
+                AgentDataCategory::RuntimePackages,
+            ),
+            (
+                "worktrees",
+                "Git 工作树数据 (worktrees，受保护)",
+                "Git Worktrees (worktrees, Protected)",
+                AgentDataCategory::WorkspaceData,
+            ),
+        ];
+
+        for name in CONFIG_AND_AUTH {
+            let child = kimi_home.join(name);
+            if fs::symlink_metadata(&child).is_ok() {
+                has_config = true;
+                config_bytes = config_bytes.saturating_add(path_size_bounded(&child));
+                // Track individual known config/auth entries only — never `kimi_home` itself!
+                roots.push(child);
+            }
+        }
+        for (name, zh, en) in CACHE_AND_LOGS {
+            let child = kimi_home.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&child) {
+                let sz = path_size_bounded(&child);
+                roots.push(child.clone());
+                sub_entries.push(AgentDataPathInfo {
+                    label_zh: (*zh).to_string(),
+                    label_en: (*en).to_string(),
+                    path: child,
+                    category: AgentDataCategory::CacheAndLogs,
+                    exists: true,
+                    is_file: meta.is_file(),
+                    size_bytes: sz,
+                    direct_cleanable: true,
+                });
+            }
+        }
+        for (name, zh, en) in SESSIONS {
+            let child = kimi_home.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&child) {
+                let sz = path_size_bounded(&child);
+                roots.push(child.clone());
+                sub_entries.push(AgentDataPathInfo {
+                    label_zh: (*zh).to_string(),
+                    label_en: (*en).to_string(),
+                    path: child,
+                    category: AgentDataCategory::HistoryAndSessions,
+                    exists: true,
+                    is_file: meta.is_file(),
+                    size_bytes: sz,
+                    direct_cleanable: true,
+                });
+            }
+        }
+        for (name, zh, en, cat) in PROTECTED {
+            let child = kimi_home.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&child) {
+                let sz = path_size_bounded(&child);
+                roots.push(child.clone());
+                sub_entries.push(AgentDataPathInfo {
+                    label_zh: (*zh).to_string(),
+                    label_en: (*en).to_string(),
+                    path: child,
+                    category: *cat,
+                    exists: true,
+                    is_file: meta.is_file(),
+                    size_bytes: sz,
+                    direct_cleanable: false,
+                });
+            }
+        }
+    }
+
+    if has_config {
+        entries.push(AgentDataPathInfo {
+            label_zh: "Kimi 配置与凭证 (自定义 KIMI_CODE_HOME，禁止整目录删除)".to_string(),
+            label_en: "Kimi Config & Auth (custom KIMI_CODE_HOME, wholesale delete disabled)"
+                .to_string(),
+            path: kimi_home.to_path_buf(),
+            category: AgentDataCategory::ConfigAndAuth,
+            exists: true,
+            is_file: false,
+            size_bytes: config_bytes,
+            direct_cleanable: false,
+        });
+    } else if sub_entries.is_empty() {
+        entries.push(AgentDataPathInfo {
+            label_zh: "Kimi 配置与凭证 (自定义 KIMI_CODE_HOME)".to_string(),
+            label_en: "Kimi Config & Auth (custom KIMI_CODE_HOME)".to_string(),
+            path: kimi_home.join("config.toml"),
+            category: AgentDataCategory::ConfigAndAuth,
+            exists: false,
+            is_file: true,
+            size_bytes: 0,
+            direct_cleanable: false,
+        });
+    }
+    entries.extend(sub_entries);
+}
+
 /// Inspects `~/.gemini` strictly for Gemini CLI's own entries, completely ignoring Antigravity
 /// sibling directories (`antigravity`, `antigravity-cli`, `config`) that share `~/.gemini/`.
 fn inspect_gemini_cli_isolated(
@@ -3293,6 +3560,33 @@ mod tests {
             ManagedAgentId::from_cli_name("agy"),
             Some(ManagedAgentId::Antigravity)
         );
+        assert_eq!(
+            ManagedAgentId::from_cli_name("kimi"),
+            Some(ManagedAgentId::KimiCli)
+        );
+        assert_eq!(
+            ManagedAgentId::from_cli_name("kimi-cli"),
+            Some(ManagedAgentId::KimiCli)
+        );
+        assert_eq!(
+            ManagedAgentId::from_cli_name("kimi-code"),
+            Some(ManagedAgentId::KimiCli)
+        );
+        assert_eq!(
+            ManagedAgentId::from_cli_name("kimi-code-cli"),
+            Some(ManagedAgentId::KimiCli)
+        );
+        assert_eq!(ManagedAgentId::ALL.len(), 22);
+        assert_eq!(
+            ManagedAgentId::KimiCli.npm_package(),
+            Some("@moonshot-ai/kimi-code")
+        );
+        assert_eq!(ManagedAgentId::KimiCli.pypi_package(), None);
+        assert_eq!(ManagedAgentId::KimiCli.cli_binary_names(), &["kimi"]);
+        assert_eq!(
+            ManagedAgentId::KimiCli.linked_adapter(),
+            Some(AgentId::KimiCli)
+        );
 
         for &agent in ManagedAgentId::ALL {
             let en = agent.summary_localized(Language::EnUs);
@@ -3553,5 +3847,166 @@ mod tests {
         let gemini2 = snap2.get(ManagedAgentId::GeminiCli).unwrap();
         assert_eq!(gemini2.presence, AgentPresence::ResidualDataOnly);
         assert_eq!(gemini2.total_data_bytes, 120 + 300);
+    }
+
+    #[test]
+    fn kimi_cli_v2_detects_native_and_npm_channels_partitions_home_and_ignores_legacy_dot_kimi() {
+        let tmp = TempDir::new().unwrap();
+        let paths = PreenPaths::for_root(tmp.path());
+        paths.ensure_base_dirs().unwrap();
+        let home = &paths.home_dir;
+
+        // 1. Native standalone binary at `~/.kimi-code/bin/kimi`
+        let native_bin = home.join(".kimi-code/bin/kimi");
+        write_mock_executable(&native_bin, "#!/bin/sh\necho '2.11.1'\n");
+        // 2. npm global install shadow binary
+        let npm_bin = home.join(".npm-global/bin/kimi");
+        write_mock_executable(&npm_bin, "#!/bin/sh\necho '2.11.1'\n");
+
+        // Populate default `~/.kimi-code` paths matching official Kimi Code CLI 2.11.1
+        for rel in [
+            ".kimi-code/credentials",
+            ".kimi-code/skills/demo",
+            ".kimi-code/cache/client-configs",
+            ".kimi-code/logs",
+            ".kimi-code/telemetry",
+            ".kimi-code/sessions/s1",
+            ".kimi-code/user-history",
+            ".kimi-code/worktrees/wt1",
+            // Legacy 1.x `~/.kimi` must NOT be attributed to Kimi Code CLI 2.11.1
+            ".kimi",
+        ] {
+            fs::create_dir_all(home.join(rel)).unwrap();
+        }
+        fs::write(home.join(".kimi-code/config.toml"), vec![b'c'; 100]).unwrap();
+        fs::write(home.join(".kimi-code/tui.toml"), vec![b'v'; 40]).unwrap();
+        fs::write(home.join(".kimi-code/mcp.json"), vec![b'm'; 50]).unwrap();
+        fs::write(home.join(".kimi-code/device_id"), vec![b'd'; 32]).unwrap();
+        fs::write(home.join(".kimi-code/business-ids.json"), vec![b'b'; 24]).unwrap();
+        fs::write(home.join(".kimi-code/region.json"), vec![b'g'; 16]).unwrap();
+        fs::write(home.join(".kimi-code/projects.json"), vec![b'j'; 20]).unwrap();
+        fs::write(
+            home.join(".kimi-code/credentials/kimi-code.json"),
+            vec![b't'; 80],
+        )
+        .unwrap();
+        fs::write(home.join(".kimi-code/skills/demo/SKILL.md"), vec![b's'; 60]).unwrap();
+        fs::write(
+            home.join(".kimi-code/cache/client-configs/c.json"),
+            vec![b'p'; 200],
+        )
+        .unwrap();
+        fs::write(home.join(".kimi-code/logs/kimi-code.log"), vec![b'l'; 300]).unwrap();
+        fs::write(home.join(".kimi-code/telemetry/q.jsonl"), vec![b'e'; 100]).unwrap();
+        fs::write(
+            home.join(".kimi-code/sessions/s1/events.jsonl"),
+            vec![b'w'; 400],
+        )
+        .unwrap();
+        fs::write(home.join(".kimi-code/user-history/h.txt"), vec![b'u'; 70]).unwrap();
+        fs::write(home.join(".kimi-code/bin/rg"), vec![b'r'; 500]).unwrap();
+        fs::write(
+            home.join(".kimi-code/worktrees/wt1/file.rs"),
+            vec![b'n'; 110],
+        )
+        .unwrap();
+        fs::write(home.join(".kimi/legacy.toml"), vec![b'x'; 999]).unwrap();
+
+        let snap = scan_agent_inventory(&paths, false);
+        let kimi = snap.get(ManagedAgentId::KimiCli).unwrap();
+        assert_eq!(kimi.presence, AgentPresence::Installed);
+        assert!(kimi.can_uninstall_binary);
+        assert!(
+            kimi.binaries
+                .iter()
+                .any(|b| b.path == native_bin && b.channel == AgentInstallChannel::NativeStandalone)
+        );
+        assert!(
+            kimi.binaries
+                .iter()
+                .any(|b| b.path == npm_bin && b.channel == AgentInstallChannel::Npm)
+        );
+
+        let native_bin_len = fs::metadata(&native_bin).unwrap().len();
+        let config_bytes = 100 + 40 + 50 + 32 + 24 + 16 + 20 + 80 + 60;
+        let cache_bytes = 200 + 300 + 100;
+        let session_bytes = 400 + 70;
+        let runtime_bytes = 500 + native_bin_len;
+        let worktree_bytes = 110;
+        assert_eq!(
+            kimi.total_data_bytes,
+            config_bytes + cache_bytes + session_bytes + runtime_bytes + worktree_bytes
+        );
+        assert_eq!(kimi.reclaimable_slim_bytes, cache_bytes);
+        assert_eq!(
+            kimi.reclaimable_with_sessions_bytes,
+            cache_bytes + session_bytes
+        );
+    }
+
+    #[test]
+    fn kimi_cli_custom_home_excludes_root_protects_bin_and_preserves_siblings() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let custom_home = home.join("custom-kimi-code-home");
+        fs::create_dir_all(custom_home.join("logs")).unwrap();
+        fs::create_dir_all(custom_home.join("credentials")).unwrap();
+        fs::create_dir_all(custom_home.join("bin")).unwrap();
+        fs::create_dir_all(custom_home.join("worktrees")).unwrap();
+        fs::write(custom_home.join("config.toml"), vec![b'c'; 40]).unwrap();
+        fs::write(custom_home.join("credentials/tok.json"), vec![b't'; 30]).unwrap();
+        fs::write(custom_home.join("logs/kimi-code.log"), vec![b'l'; 120]).unwrap();
+        fs::write(custom_home.join("bin/kimi"), vec![b'b'; 50]).unwrap();
+        fs::write(custom_home.join("worktrees/wt.txt"), vec![b'w'; 25]).unwrap();
+        fs::write(custom_home.join("unrelated-user-file.txt"), vec![b'u'; 777]).unwrap();
+
+        let mut roots = Vec::new();
+        let mut entries = Vec::new();
+        inspect_kimi_cli_data(&home, Some(&custom_home), &mut roots, &mut entries);
+
+        // `custom_home` itself and `~/.kimi-code` itself MUST NEVER be in `roots`!
+        assert!(!roots.contains(&custom_home));
+        assert!(!roots.contains(&home.join(".kimi-code")));
+        assert!(!roots.contains(&custom_home.join("unrelated-user-file.txt")));
+
+        let total: u64 = entries
+            .iter()
+            .filter(|e| e.exists)
+            .map(|e| e.size_bytes)
+            .sum();
+        assert_eq!(total, 40 + 30 + 120 + 50 + 25);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.path == custom_home.join("bin") && !e.direct_cleanable)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.path == custom_home.join("worktrees") && !e.direct_cleanable)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.path == custom_home && !e.direct_cleanable)
+        );
+
+        // When custom KIMI_CODE_HOME is `home` itself, refuse to enumerate/clean `home/logs` etc.
+        fs::create_dir_all(home.join("logs")).unwrap();
+        let mut home_roots = Vec::new();
+        let mut home_entries = Vec::new();
+        inspect_kimi_cli_data(&home, Some(&home), &mut home_roots, &mut home_entries);
+        assert!(home_roots.is_empty());
+
+        // When custom KIMI_CODE_HOME is a symlink, refuse to traverse into its target.
+        #[cfg(unix)]
+        {
+            let link_home = home.join("kimi-symlink");
+            std::os::unix::fs::symlink(&custom_home, &link_home).unwrap();
+            let mut link_roots = Vec::new();
+            let mut link_entries = Vec::new();
+            inspect_kimi_cli_data(&home, Some(&link_home), &mut link_roots, &mut link_entries);
+            assert!(link_roots.is_empty());
+        }
     }
 }

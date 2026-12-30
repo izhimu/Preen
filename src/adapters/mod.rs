@@ -1,8 +1,8 @@
-//! Host AI Agent adapters across 16 mainstream clients (`Claude Code`, `Codex CLI`, `Gemini CLI`,
+//! Host AI Agent adapters across 17 mainstream clients (`Claude Code`, `Codex CLI`, `Gemini CLI`,
 //! `Cursor`, `Windsurf`, `OpenCode`, `Oh My Pi (OMP)`, `Pi Coding Agent`, `Cline`, `Antigravity`,
-//! `Claude Desktop`, `VS Code / Copilot`, `Roo Code`, `Zed`, `Trae`, `Kiro`) implementing
-//! format-preserving in-place MCP configuration updates, JSONC/TOML parsing, accurate detection,
-//! and existing asset discovery.
+//! `Kimi Code CLI`, `Claude Desktop`, `VS Code / Copilot`, `Roo Code`, `Zed`, `Trae`, `Kiro`)
+//! implementing format-preserving in-place MCP configuration updates, JSONC/TOML parsing, accurate
+//! detection, and existing asset discovery.
 
 pub mod antigravity;
 pub mod claude_code;
@@ -12,6 +12,7 @@ pub mod codex;
 pub mod cursor;
 pub mod gemini_cli;
 pub mod json_util;
+pub mod kimi_cli;
 pub mod kiro;
 pub mod omp;
 pub mod opencode;
@@ -182,6 +183,7 @@ pub fn adapter_for(id: AgentId) -> &'static dyn AgentAdapter {
         AgentId::Pi => &pi::PiAdapter,
         AgentId::Cline => &cline::ClineAdapter,
         AgentId::Antigravity => &antigravity::AntigravityAdapter,
+        AgentId::KimiCli => &kimi_cli::KimiCliAdapter,
         AgentId::ClaudeDesktop => &claude_desktop::ClaudeDesktopAdapter,
         AgentId::VsCodeCopilot => &vscode_copilot::VsCodeCopilotAdapter,
         AgentId::RooCode => &roo_code::RooCodeAdapter,
@@ -193,7 +195,7 @@ pub fn adapter_for(id: AgentId) -> &'static dyn AgentAdapter {
 
 /// Computes a lightweight metadata fingerprint (`mtime` + size + child names + symlink targets +
 /// `SKILL.md` mtimes) across Preen's `preen.toml`/`state.json`, universal `~/.agents/skills`, and
-/// all 16 host Agent configs and skill folders without parsing file contents.
+/// all 17 host Agent configs and skill folders without parsing file contents.
 pub fn compute_host_fingerprint(paths: &PreenPaths) -> u64 {
     compute_host_fingerprint_with_extra_dirs(paths, &[])
 }

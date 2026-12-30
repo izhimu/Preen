@@ -26,6 +26,7 @@ const SNAPSHOT_CONFIG_NAMES: &[&str] = &[
     "mcp_config.json",
     "claude_desktop_config.json",
     "config.toml",
+    "tui.toml",
     "opencode.json",
     "opencode.jsonc",
     "openclaw.json",
@@ -621,10 +622,30 @@ pub fn plan_or_clean_agent_data(
     }
 }
 
+fn kimi_custom_home_dir(paths: &PreenPaths) -> Option<PathBuf> {
+    let default_root = paths.home_dir.join(".kimi-code");
+    paths
+        .env_override("KIMI_CODE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p != &default_root)
+}
+
 fn collect_clean_targets(
     paths: &PreenPaths,
     item: &AgentInventoryItem,
     mode: AgentCleanMode,
+) -> Vec<PathBuf> {
+    let custom_home = (item.id == ManagedAgentId::KimiCli)
+        .then(|| kimi_custom_home_dir(paths))
+        .flatten();
+    collect_clean_targets_with_kimi_home(paths, item, mode, custom_home.as_deref())
+}
+
+fn collect_clean_targets_with_kimi_home(
+    paths: &PreenPaths,
+    item: &AgentInventoryItem,
+    mode: AgentCleanMode,
+    kimi_custom_home: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut targets = Vec::new();
 
@@ -720,6 +741,22 @@ fn collect_clean_targets(
                 }
             }
         }
+    }
+
+    // Defense in depth: when KIMI_CODE_HOME is customized, never delete that directory
+    // wholesale or any ancestor directory containing it. Also refuse targets inside a
+    // symlinked custom home or when custom home aliases `paths.home_dir`.
+    if item.id == ManagedAgentId::KimiCli
+        && let Some(custom) = kimi_custom_home
+    {
+        let custom_is_unsafe = custom == paths.home_dir
+            || fs::symlink_metadata(custom).is_ok_and(|m| crate::platform::is_link_or_junction(&m))
+            || (custom.exists()
+                && paths.home_dir.exists()
+                && fs::canonicalize(custom).ok() == fs::canonicalize(&paths.home_dir).ok());
+        targets.retain(|t| {
+            t != custom && !custom.starts_with(t) && !(custom_is_unsafe && t.starts_with(custom))
+        });
     }
 
     targets.sort();
@@ -1060,5 +1097,250 @@ mod tests {
         let gemini_after = snap_after.get(ManagedAgentId::GeminiCli).unwrap();
         assert_eq!(gemini_after.presence, AgentPresence::NotInstalled);
         assert_eq!(gemini_after.total_data_bytes, 0);
+    }
+
+    #[test]
+    fn kimi_cli_v2_tiered_cleanup_protects_bin_auth_worktrees_and_custom_home() {
+        use crate::core::agent_manager::{AgentBinaryHit, AgentDataPathInfo, AgentPresence};
+
+        let tmp = TempDir::new().unwrap();
+        let paths = PreenPaths::for_root(tmp.path());
+        paths.ensure_base_dirs().unwrap();
+        let home = &paths.home_dir;
+
+        // Central Preen skill store target (must survive FullReset symlink unlink)
+        let central_skill = paths.config_dir.join("skills/kimi-test");
+        fs::create_dir_all(&central_skill).unwrap();
+        fs::write(central_skill.join("SKILL.md"), "# Keep me\n").unwrap();
+
+        let kimi_dir = home.join(".kimi-code");
+        for rel in [
+            "credentials",
+            "skills",
+            "cache/client-configs",
+            "logs",
+            "telemetry",
+            "sessions/s1",
+            "user-history",
+            "bin",
+            "worktrees/wt1",
+        ] {
+            fs::create_dir_all(kimi_dir.join(rel)).unwrap();
+        }
+        fs::write(kimi_dir.join("config.toml"), "default_model = 'k2'\n").unwrap();
+        fs::write(kimi_dir.join("tui.toml"), "theme = 'dark'\n").unwrap();
+        fs::write(kimi_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(kimi_dir.join("device_id"), "dev-123").unwrap();
+        fs::write(kimi_dir.join("credentials/kimi-code.json"), "secret").unwrap();
+        fs::write(
+            kimi_dir.join("cache/client-configs/c.json"),
+            vec![b'p'; 200],
+        )
+        .unwrap();
+        fs::write(kimi_dir.join("logs/kimi-code.log"), vec![b'l'; 300]).unwrap();
+        fs::write(kimi_dir.join("telemetry/t.jsonl"), vec![b'e'; 100]).unwrap();
+        fs::write(kimi_dir.join("sessions/s1/events.jsonl"), vec![b'w'; 150]).unwrap();
+        fs::write(kimi_dir.join("user-history/h.txt"), vec![b'u'; 50]).unwrap();
+        fs::write(kimi_dir.join("bin/kimi"), vec![b'k'; 600]).unwrap();
+        fs::write(kimi_dir.join("bin/rg"), vec![b'r'; 400]).unwrap();
+        fs::write(kimi_dir.join("worktrees/wt1/keep.rs"), "worktree").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&central_skill, kimi_dir.join("skills/kimi-test")).unwrap();
+
+        // 1. SafeSlim without sessions
+        let snap1 = scan_agent_inventory(&paths, false);
+        let k1 = snap1.get(ManagedAgentId::KimiCli).unwrap();
+        let slim1 = plan_or_clean_agent_data(
+            &paths,
+            k1,
+            AgentCleanMode::SafeSlim {
+                include_sessions: false,
+            },
+            false,
+        );
+        assert!(slim1.ok);
+        assert!(!kimi_dir.join("cache").exists());
+        assert!(!kimi_dir.join("logs").exists());
+        assert!(!kimi_dir.join("telemetry").exists());
+        assert!(kimi_dir.join("sessions").exists());
+        assert!(kimi_dir.join("user-history").exists());
+        assert!(kimi_dir.join("config.toml").exists());
+        assert!(kimi_dir.join("tui.toml").exists());
+        assert!(kimi_dir.join("mcp.json").exists());
+        assert!(kimi_dir.join("credentials/kimi-code.json").exists());
+        assert!(kimi_dir.join("bin/kimi").exists());
+        assert!(kimi_dir.join("bin/rg").exists());
+        assert!(kimi_dir.join("worktrees/wt1/keep.rs").exists());
+
+        // 2. FullReset preserves bin/, worktrees/, and central skill store target; snapshots configs
+        let snap2 = scan_agent_inventory(&paths, false);
+        let k2 = snap2.get(ManagedAgentId::KimiCli).unwrap();
+        let reset = plan_or_clean_agent_data(
+            &paths,
+            k2,
+            AgentCleanMode::FullReset {
+                include_workspaces: false,
+            },
+            false,
+        );
+        assert!(reset.ok);
+        assert!(central_skill.join("SKILL.md").exists());
+        assert!(kimi_dir.join("bin/kimi").exists());
+        assert!(kimi_dir.join("bin/rg").exists());
+        assert!(kimi_dir.join("worktrees/wt1/keep.rs").exists());
+        assert!(!kimi_dir.join("config.toml").exists());
+        assert!(!kimi_dir.join("credentials").exists());
+        assert!(paths.data_dir.join("backups/agent-reset/kimi-cli").exists());
+
+        // 3. Defense-in-depth: custom KIMI_CODE_HOME itself (and ancestors) NEVER targeted
+        let custom_home = home.join("custom-kimi-code");
+        fs::create_dir_all(custom_home.join("logs")).unwrap();
+        fs::write(custom_home.join("logs/kimi-code.log"), "log").unwrap();
+        fs::write(custom_home.join("unrelated.txt"), "keep").unwrap();
+        let fake_item = AgentInventoryItem {
+            id: ManagedAgentId::KimiCli,
+            presence: AgentPresence::ResidualDataOnly,
+            binaries: Vec::new(),
+            root_data_dirs: vec![home.clone(), custom_home.clone(), custom_home.join("logs")],
+            data_paths: vec![AgentDataPathInfo {
+                label_zh: "logs".into(),
+                label_en: "logs".into(),
+                path: custom_home.join("logs"),
+                category: AgentDataCategory::CacheAndLogs,
+                exists: true,
+                is_file: false,
+                size_bytes: 100,
+                direct_cleanable: true,
+            }],
+            total_data_bytes: 100,
+            reclaimable_slim_bytes: 100,
+            reclaimable_with_sessions_bytes: 100,
+            can_uninstall_binary: false,
+        };
+        let targets = collect_clean_targets_with_kimi_home(
+            &paths,
+            &fake_item,
+            AgentCleanMode::FullReset {
+                include_workspaces: true,
+            },
+            Some(&custom_home),
+        );
+        assert!(!targets.contains(home));
+        assert!(!targets.contains(&custom_home));
+        assert!(!targets.contains(&custom_home.join("unrelated.txt")));
+        assert!(targets.contains(&custom_home.join("logs")));
+
+        // 3b. When KIMI_CODE_HOME is home itself or a symlink, refuse targets inside it
+        fs::create_dir_all(home.join("logs")).unwrap();
+        let home_alias_item = AgentInventoryItem {
+            root_data_dirs: vec![home.clone(), home.join("logs")],
+            ..fake_item.clone()
+        };
+        let home_targets = collect_clean_targets_with_kimi_home(
+            &paths,
+            &home_alias_item,
+            AgentCleanMode::FullReset {
+                include_workspaces: true,
+            },
+            Some(home),
+        );
+        assert!(home_targets.is_empty());
+
+        #[cfg(unix)]
+        {
+            let link_home = home.join("kimi-link");
+            std::os::unix::fs::symlink(&custom_home, &link_home).unwrap();
+            let link_item = AgentInventoryItem {
+                root_data_dirs: vec![link_home.clone(), link_home.join("logs")],
+                ..fake_item
+            };
+            let link_targets = collect_clean_targets_with_kimi_home(
+                &paths,
+                &link_item,
+                AgentCleanMode::FullReset {
+                    include_workspaces: true,
+                },
+                Some(&link_home),
+            );
+            assert!(link_targets.is_empty());
+        }
+
+        // 4. Uninstall dry-run for npm channel uses `@moonshot-ai/kimi-code` (never uv!)
+        let npm_item = AgentInventoryItem {
+            id: ManagedAgentId::KimiCli,
+            presence: AgentPresence::Installed,
+            binaries: vec![AgentBinaryHit {
+                command_name: "kimi".into(),
+                path: home.join(".npm-global/bin/kimi"),
+                resolved_path: home
+                    .join(".npm-global/lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs"),
+                channel: AgentInstallChannel::Npm,
+                version: Some("2.11.1".into()),
+                is_primary: true,
+                is_symlink: true,
+            }],
+            root_data_dirs: Vec::new(),
+            data_paths: Vec::new(),
+            total_data_bytes: 0,
+            reclaimable_slim_bytes: 0,
+            reclaimable_with_sessions_bytes: 0,
+            can_uninstall_binary: true,
+        };
+        let npm_uninstall = plan_or_uninstall_agent(
+            &paths,
+            &npm_item,
+            AgentUninstallOptions {
+                purge_user_data: false,
+                dry_run: true,
+            },
+        );
+        assert!(npm_uninstall.ok);
+        assert!(
+            npm_uninstall
+                .executed_commands
+                .iter()
+                .any(|c| c.contains("uninstall -g @moonshot-ai/kimi-code"))
+        );
+        assert!(
+            !npm_uninstall
+                .executed_commands
+                .iter()
+                .any(|c| c.contains("uv"))
+        );
+
+        // 5. Uninstall dry-run for native binary removes only `~/.kimi-code/bin/kimi`, not `bin/`
+        let native_item = AgentInventoryItem {
+            id: ManagedAgentId::KimiCli,
+            presence: AgentPresence::Installed,
+            binaries: vec![AgentBinaryHit {
+                command_name: "kimi".into(),
+                path: kimi_dir.join("bin/kimi"),
+                resolved_path: kimi_dir.join("bin/kimi"),
+                channel: AgentInstallChannel::NativeStandalone,
+                version: Some("2.11.1".into()),
+                is_primary: true,
+                is_symlink: false,
+            }],
+            root_data_dirs: Vec::new(),
+            data_paths: Vec::new(),
+            total_data_bytes: 0,
+            reclaimable_slim_bytes: 0,
+            reclaimable_with_sessions_bytes: 0,
+            can_uninstall_binary: true,
+        };
+        let native_uninstall = plan_or_uninstall_agent(
+            &paths,
+            &native_item,
+            AgentUninstallOptions {
+                purge_user_data: false,
+                dry_run: true,
+            },
+        );
+        assert!(native_uninstall.ok);
+        assert_eq!(
+            native_uninstall.affected_paths,
+            vec![kimi_dir.join("bin/kimi")]
+        );
     }
 }

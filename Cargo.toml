@@ -1,9 +1,9 @@
 [package]
 name = "preen"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.92"
-description = "Local AI Skills, MCP servers, 21-Agent lifecycle, live Provider quotas, and deterministic Stage DAG workflow manager across 16 coding clients"
+description = "Local AI Skills, MCP servers, 22-Agent lifecycle, live Provider quotas, and deterministic Stage DAG workflow manager across 17 coding clients"
 license = "MIT"
 repository = "https://github.com/izhimu/Preen"
 

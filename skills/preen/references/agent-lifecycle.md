@@ -1,4 +1,4 @@
-# Preen 本机 AI Agent 安装盘点、卸载预览与缓存瘦身（21 款）
+# Preen 本机 AI Agent 安装盘点、卸载预览与缓存瘦身（22 款）
 
 注意：Preen **不检查或执行第三方 AI Agent 的版本升级**，仅负责安装盘点、安全卸载与存储瘦身。
 
@@ -27,3 +27,10 @@ preen agent uninstall <managed-agent-id> --dry-run --json
 # 预览缓存与日志瘦身（--include-sessions 可选一并清理历史会话库）
 preen agent clean <managed-agent-id> [--include-sessions] --dry-run --json
 ```
+
+## 3. `kimi-cli`（Kimi Code CLI 2.11.1）说明
+
+- **标识符与别名**：标准 ID `kimi-cli`，别名 `kimi`、`kimi-code`、`kimi-code-cli`。
+- **官方包与安装渠道**：支持原生二进制 `~/.kimi-code/bin/kimi` 与 npm 包 [`@moonshot-ai/kimi-code`](https://www.npmjs.com/package/@moonshot-ai/kimi-code)。
+- **数据目录与配置**：`KIMI_CODE_HOME` 默认 `~/.kimi-code`；包含 `mcp.json`（支持 `stdio` / `http` / `sse`）与 `skills/`。
+- **卸载与清理边界**：默认缓存瘦身仅清理缓存、日志与遥测等可再生目录，保留登录态、核心配置、`skills/` 软链及原生 `~/.kimi-code/bin/`；卸载预览按实际渠道区分（npm 为 `@moonshot-ai/kimi-code`，原生仅目标二进制 `~/.kimi-code/bin/kimi`）。

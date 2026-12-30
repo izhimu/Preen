@@ -343,6 +343,84 @@ pub fn load_workflow_definition(
     Ok(def)
 }
 
+// Gate commands are executable. Only load snapshots from the user's trusted store.
+pub fn cache_run_definition(paths: &PreenPaths, def: &WorkflowDefinition) -> Result<()> {
+    def.validate()?;
+    let dir = paths.data_dir.join("flow-definitions");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.json", def.definition_hash()));
+    let body = serde_json::to_string(def)?;
+    if fs::read_to_string(&path).ok().as_deref() != Some(&body) {
+        atomic_write_str(&path, &body)?;
+    }
+    Ok(())
+}
+
+pub fn load_run_definition(paths: &PreenPaths, state: &FlowRunState) -> Result<WorkflowDefinition> {
+    let hash = state.definition_hash.as_deref().context(
+        "旧实例未固定工作流，请用 preen flow pin <slug> --from <原版.toml> 绑定可信定义",
+    )?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("无效的工作流摘要");
+    }
+    let path = paths
+        .data_dir
+        .join("flow-definitions")
+        .join(format!("{hash}.json"));
+    let raw = fs::read(&path).with_context(|| {
+        format!(
+            "缺少工作流快照 {}，请用 flow pin --from 恢复原版",
+            path.display()
+        )
+    })?;
+    let def: WorkflowDefinition = serde_json::from_slice(&raw)?;
+    def.validate()?;
+    check_run_definition(state, &def)?;
+    Ok(def)
+}
+
+fn check_run_definition(state: &FlowRunState, def: &WorkflowDefinition) -> Result<()> {
+    if state.workflow_id != def.id {
+        bail!("状态工作流与定义不匹配");
+    }
+    if let Some(hash) = &state.definition_hash
+        && *hash != def.definition_hash()
+    {
+        bail!("工作流快照摘要不匹配，拒绝切换运行中的工作流");
+    }
+    Ok(())
+}
+
+pub fn pin_run_definition(
+    paths: &PreenPaths,
+    workspace: &Path,
+    slug: &str,
+    def: &WorkflowDefinition,
+) -> Result<String> {
+    let workspace = canonical_existing_dir(workspace, "状态工作区")?;
+    let dir = secure_flow_run_dir(&workspace, slug, false)?;
+    let _guard = acquire_exclusive_file_lock(&secure_flow_lock_path(&dir)?)?;
+    let mut state = load_flow_run_state(&workspace, slug)?;
+    check_run_definition(&state, def)?;
+    if def
+        .stages
+        .get(state.current_stage_index)
+        .is_none_or(|stage| {
+            state
+                .current_stage_id
+                .as_ref()
+                .is_some_and(|id| id != &stage.id)
+        })
+    {
+        bail!("原版定义与当前阶段不匹配");
+    }
+    cache_run_definition(paths, def)?;
+    let hash = def.definition_hash();
+    state.definition_hash = Some(hash.clone());
+    save_flow_run_state_unlocked(&workspace, slug, &state)?;
+    Ok(hash)
+}
+
 /// Discovers all valid `*.toml` workflow definitions inside `~/.agents/workflows/`.
 pub fn scan_workflows_store(paths: &PreenPaths) -> Vec<WorkflowDefinition> {
     let dir = paths.workflows_store_dir();
@@ -543,6 +621,8 @@ pub struct StagePromptRecord {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlowRunState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_hash: Option<String>,
     pub workflow_id: String,
     pub slug: String,
     pub task: String,
@@ -580,6 +660,9 @@ pub struct FlowRunState {
 /// Hosts execute agents; Preen only resolves routes, writes prompts, and verifies gates.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FlowStepDispatch {
+    pub definition_hash: Option<String>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub execution_guidance: &'static str,
     pub workflow_id: String,
     pub slug: String,
     pub status: FlowRunStatus,
@@ -1011,6 +1094,7 @@ pub fn start_workflow_run(
         .map(|id| BTreeMap::from([(id.clone(), 1)]))
         .unwrap_or_default();
     let state = FlowRunState {
+        definition_hash: Some(def.definition_hash()),
         workflow_id: def.id.clone(),
         slug: slug.to_string(),
         task: task.trim().to_string(),
@@ -1473,13 +1557,7 @@ pub fn inspect_flow_run(
     inventory: &AgentInventorySnapshot,
 ) -> Result<FlowStepDispatch> {
     let mut state = load_flow_run_state(workspace_dir, slug)?;
-    if state.workflow_id != def.id {
-        bail!(
-            "状态工作流 `{}` 与定义 `{}` 不匹配",
-            state.workflow_id,
-            def.id
-        );
-    }
+    check_run_definition(&state, def)?;
     apply_artifact_dir(&mut state, def, artifact_dir)?;
     build_stage_dispatch(
         workspace_dir,
@@ -1510,13 +1588,7 @@ pub fn write_flow_stage_prompt(
     let run_dir = secure_flow_run_dir(&workspace, slug, false)?;
     let _guard = acquire_exclusive_file_lock(&secure_flow_lock_path(&run_dir)?)?;
     let mut state = load_flow_run_state(&workspace, slug)?;
-    if state.workflow_id != def.id {
-        bail!(
-            "状态工作流 `{}` 与定义 `{}` 不匹配",
-            state.workflow_id,
-            def.id
-        );
-    }
+    check_run_definition(&state, def)?;
     apply_artifact_dir(&mut state, def, artifact_dir)?;
     let mut dispatch = build_stage_dispatch(
         &workspace, def, &state, providers, models, routing, quota, inventory,
@@ -1550,13 +1622,7 @@ pub fn advance_workflow_run(
     let run_dir = secure_flow_run_dir(&workspace, slug, false)?;
     let _guard = acquire_exclusive_file_lock(&secure_flow_lock_path(&run_dir)?)?;
     let mut state = load_flow_run_state(&workspace, slug)?;
-    if state.workflow_id != def.id {
-        bail!(
-            "状态工作流 `{}` 与定义 `{}` 不匹配",
-            state.workflow_id,
-            def.id
-        );
-    }
+    check_run_definition(&state, def)?;
     apply_artifact_dir(&mut state, def, artifact_dir)?;
     let workspace_dir = workspace.as_path();
     if state.status == FlowRunStatus::Completed {
@@ -2007,6 +2073,11 @@ pub fn build_stage_dispatch(
         route_error.clone()
     };
     Ok(FlowStepDispatch {
+        definition_hash: state.definition_hash.clone(),
+        execution_guidance: super::flow_compile::lite_execution_guidance(
+            super::flow_compile::detect_mode_profile(def),
+        )
+        .trim_end(),
         workflow_id: def.id.clone(),
         slug: state.slug.clone(),
         status: state.status,
@@ -2110,6 +2181,7 @@ pub const fn workflow_target_format_label(agent: AgentId) -> &'static str {
         AgentId::Trae => "Trae Command (.md)",
         AgentId::Cursor => "Cursor Command (.md)",
         AgentId::Antigravity => "Antigravity Workflow Skill (SKILL.md)",
+        AgentId::KimiCli => "Kimi Code CLI Skill (SKILL.md)",
         AgentId::ClaudeCode | AgentId::Codex | AgentId::VsCodeCopilot | AgentId::Kiro => {
             "Manual Workflow Skill (SKILL.md)"
         }
@@ -2241,6 +2313,7 @@ pub fn compile_workflow_for_agent(
         AgentId::ClaudeCode
         | AgentId::Codex
         | AgentId::Antigravity
+        | AgentId::KimiCli
         | AgentId::VsCodeCopilot
         | AgentId::Kiro => {
             let Some(skills_root) = adapter_for(agent).skills_dir(paths) else {
@@ -2313,6 +2386,7 @@ pub(crate) fn expected_workflow_target_with_root(
         AgentId::ClaudeCode
         | AgentId::Codex
         | AgentId::Antigravity
+        | AgentId::KimiCli
         | AgentId::VsCodeCopilot
         | AgentId::Kiro => {
             let Some(root) = adapter_for(agent).skills_dir(paths) else {
@@ -2364,6 +2438,7 @@ fn mount_check_base(paths: &PreenPaths, trusted_root: &Path, target: &Path) -> P
     for agent_dir in [
         crate::adapters::omp::OmpAdapter::agent_dir(paths),
         crate::adapters::pi::PiAdapter::agent_dir(paths),
+        crate::adapters::kimi_cli::KimiCliAdapter::kimi_home(paths),
     ] {
         if target.starts_with(&agent_dir)
             && let Some(parent) = agent_dir.parent()
@@ -2442,6 +2517,7 @@ pub(crate) fn validate_mount_destination_under_paths(
     for agent_dir in [
         crate::adapters::omp::OmpAdapter::agent_dir(paths),
         crate::adapters::pi::PiAdapter::agent_dir(paths),
+        crate::adapters::kimi_cli::KimiCliAdapter::kimi_home(paths),
     ] {
         if target.starts_with(&agent_dir) {
             ensure_no_link_meta(&agent_dir, "客户端代理目录")?;
@@ -2475,6 +2551,7 @@ pub(crate) fn validate_owned_workflow_artifact(
     for agent_dir in [
         crate::adapters::omp::OmpAdapter::agent_dir(paths),
         crate::adapters::pi::PiAdapter::agent_dir(paths),
+        crate::adapters::kimi_cli::KimiCliAdapter::kimi_home(paths),
     ] {
         if expected_path.starts_with(&agent_dir) {
             ensure_no_link_meta(&agent_dir, "客户端代理目录")?;
@@ -3471,6 +3548,34 @@ mod tests {
                 .contains("disable-model-invocation: true")
         );
 
+        // 3a. Kimi Code CLI 2.11.1 -> `.kimi-code/skills/flow-spec-driven-dev/SKILL.md`
+        //     (includes `disable-model-invocation: true`, natively honored by 2.11.1)
+        let kimi_skill = set_workflow_agent_enabled(
+            &paths,
+            &wf,
+            &mut reg,
+            &mut ledger_map,
+            5,
+            AgentId::KimiCli,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            kimi_skill,
+            paths
+                .home_dir
+                .join(".kimi-code")
+                .join("skills")
+                .join("flow-spec-driven-dev")
+                .join("SKILL.md")
+        );
+        assert!(
+            fs::read_to_string(&kimi_skill)
+                .unwrap()
+                .contains("disable-model-invocation: true")
+        );
+
         // 3b. Codex -> `.codex/skills/flow-spec-driven-dev/SKILL.md` (includes `disable-model-invocation: true`)
         let codex_skill = set_workflow_agent_enabled(
             &paths,
@@ -3493,6 +3598,7 @@ mod tests {
             AgentId::GeminiCli,
             AgentId::ClaudeCode,
             AgentId::Antigravity,
+            AgentId::KimiCli,
             AgentId::Codex,
             AgentId::Kiro,
         ] {
@@ -3502,6 +3608,7 @@ mod tests {
         assert!(!gem_path.exists());
         assert!(!claude_js.exists());
         assert!(!agy_skill.exists());
+        assert!(!kimi_skill.exists());
         assert!(reg.agents.is_empty());
         assert!(ledger_map.is_empty());
     }
@@ -3828,6 +3935,24 @@ mod tests {
                 .all(|entry| !entry.file_name().to_string_lossy().contains(".attempt-"))
         );
         wf.stages[0].instruction = "Changed instruction".into();
+        assert!(
+            inspect_flow_run(
+                &ws,
+                &wf,
+                "fresh-run",
+                None,
+                &providers,
+                &models,
+                &routing,
+                &quota,
+                &inv
+            )
+            .is_err()
+        );
+        // Legacy records did not pin a definition. Keep testing stale prompts independently.
+        let mut legacy = load_flow_run_state(&ws, "fresh-run").unwrap();
+        legacy.definition_hash = None;
+        save_flow_run_state(&ws, &legacy).unwrap();
         let changed = inspect_flow_run(
             &ws,
             &wf,

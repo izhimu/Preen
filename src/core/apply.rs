@@ -1,5 +1,5 @@
 //! Instant non-destructive in-place apply engine (`core::apply`), host Agent scanner, drift
-//! detector, and safe dry-run / execute Auto-Configuration engine across all 16 supported Agents.
+//! detector, and safe dry-run / execute Auto-Configuration engine across all 17 supported Agents.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -556,7 +556,7 @@ pub fn upsert_managed_mcp(
         .map(|e| e.agents.clone())
         .unwrap_or_default();
 
-    // Filter out unsupported agents (e.g. legacy SSE on Codex / Antigravity) cleanly
+    // Filter out unsupported agents (e.g. legacy SSE on Codex / Antigravity / Pi) cleanly
     let mut applied_agents = BTreeSet::new();
     for &agent in &new_entry.agents {
         if !agent.supports_mcp()
@@ -754,7 +754,7 @@ pub fn delete_managed_mcp(
     Ok(())
 }
 
-/// Pure read-only host inspection across all 16 Agents, detecting installation state, unmanaged
+/// Pure read-only host inspection across all 17 Agents, detecting installation state, unmanaged
 /// Skills & MCP servers, disabled MCP servers, parse errors, and skill/MCP drift.
 pub fn inspect_host_agents(
     paths: &PreenPaths,

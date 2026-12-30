@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 - 2026-12-30
+
+- Added Kimi Code CLI (`kimi-cli`) adapter and lifecycle management support, expanding coverage to 17 coding clients (15 Skills + MCP, 2 MCP-only) and 22 managed AI agents.
+- Pinned running workflow instances to SHA-256 snapshots of their start-time definitions under `flow-definitions/`, added `preen flow pin <slug> --from <path>` to recover legacy runs, and resolved `flow context --workflow <id> --slug <slug>` against the pinned definition.
+- Added `execution_guidance` hints for workflow dispatches.
+
 ## 0.1.2 - 2026-12-24
 
 - Added Sidecar workflow CLI commands and options (`flow prompt`, `flow compile`, `flow context`, `flow task`, `flow snapshot`, and `--artifact-dir` / `--write-prompt` / `--skip-checks`) so hosts execute agents while Preen manages routing, prompts, state, and deterministic gates.

@@ -55,11 +55,12 @@ use crate::{
         },
         registry::{OwnershipLedger, PreenConfig},
         workflow::{
-            WorkflowDefinition, WorkflowRegistryEntry, advance_workflow_run,
+            WorkflowDefinition, WorkflowRegistryEntry, advance_workflow_run, cache_run_definition,
             delete_managed_workflow, import_workflow_toml_file, inspect_flow_run,
-            load_flow_run_state, load_workflow_definition, new_blank_workflow_definition,
-            save_workflow_definition, scan_workflows_store, set_workflow_agent_enabled,
-            start_workflow_run, sync_global_routing_policy_skill, write_flow_stage_prompt,
+            load_flow_run_state, load_run_definition, load_workflow_definition,
+            new_blank_workflow_definition, pin_run_definition, save_workflow_definition,
+            scan_workflows_store, set_workflow_agent_enabled, start_workflow_run,
+            sync_global_routing_policy_skill, write_flow_stage_prompt,
         },
     },
     platform::{PreenPaths, validate_safe_slug},
@@ -200,7 +201,7 @@ pub enum RouteCommands {
     AddCandidate {
         /// 目标角色标识
         role: String,
-        /// 调用客户端标识（如 codex, omp, claude, antigravity, opencode, gemini）
+        /// 调用客户端标识（如 codex, omp, claude, antigravity, opencode, gemini, kimi）
         #[arg(long)]
         agent: String,
         /// 可选指定模型标识
@@ -268,7 +269,7 @@ pub enum FlowCommands {
     Enable {
         /// 工作流 ID（如 spec-driven-dev）
         id: String,
-        /// 目标客户端（如 `detected`, `claude,codex,gemini,opencode,antigravity,cursor`）
+        /// 目标客户端（如 `detected`, `claude,codex,gemini,kimi,opencode,antigravity,cursor`）
         #[arg(long)]
         agent: String,
     },
@@ -294,6 +295,14 @@ pub enum FlowCommands {
         /// 宿主独立 worktree 的产物目录；默认与 `--cwd` 相同
         #[arg(long)]
         artifact_dir: Option<PathBuf>,
+    },
+    /// 用可信原版定义绑定旧实例或恢复丢失的同版本快照
+    Pin {
+        slug: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        from: PathBuf,
     },
     /// 查看指定工作流运行实例的当前阶段、路由选型与门禁状态
     Status {
@@ -1706,6 +1715,16 @@ pub fn run_flow_command(
             let _ = (id, agent, is_enable);
             unreachable!("handled before")
         }
+        FlowCommands::Pin { slug, cwd, from } => {
+            let ws = resolve_cwd(cwd)?;
+            let def: WorkflowDefinition = toml::from_str(&fs::read_to_string(&from)?)?;
+            let hash = pin_run_definition(paths, &ws, &slug, &def)?;
+            if as_json {
+                println!("{}", json!({"slug":slug,"definition_hash":hash}));
+            } else {
+                println!("{slug} {hash}");
+            }
+        }
         FlowCommands::Start {
             workflow,
             slug,
@@ -1715,6 +1734,7 @@ pub fn run_flow_command(
         } => {
             let ws = resolve_cwd(cwd)?;
             let def = ensure_workflow_loaded(&workflow, config)?;
+            cache_run_definition(paths, &def)?;
             let quota = QuotaLedger::load_or_default(paths)?;
             let inv = scan_agent_presence_fast(paths);
             let disp = start_workflow_run(
@@ -1739,7 +1759,7 @@ pub fn run_flow_command(
         } => {
             let ws = resolve_cwd(cwd)?;
             let state = load_flow_run_state(&ws, &slug)?;
-            let def = ensure_workflow_loaded(&state.workflow_id, config)?;
+            let def = load_run_definition(paths, &state)?;
             let quota = QuotaLedger::load_or_default(paths)?;
             let inv = scan_agent_presence_fast(paths);
             let disp = if write_prompt {
@@ -1777,7 +1797,7 @@ pub fn run_flow_command(
         } => {
             let ws = resolve_cwd(cwd)?;
             let state = load_flow_run_state(&ws, &slug)?;
-            let def = ensure_workflow_loaded(&state.workflow_id, config)?;
+            let def = load_run_definition(paths, &state)?;
             let quota = QuotaLedger::load_or_default(paths)?;
             let inv = scan_agent_presence_fast(paths);
             let disp = if write {
@@ -1815,7 +1835,7 @@ pub fn run_flow_command(
         } => {
             let ws = resolve_cwd(cwd)?;
             let prev = load_flow_run_state(&ws, &slug)?;
-            let def = ensure_workflow_loaded(&prev.workflow_id, config)?;
+            let def = load_run_definition(paths, &prev)?;
             let quota = QuotaLedger::load_or_default(paths)?;
             let inv = scan_agent_presence_fast(paths);
             let disp = advance_workflow_run(
@@ -1916,6 +1936,9 @@ fn print_flow_dispatch(
             disp.stage_id
         );
         println!("  执行模式: {}", disp.execution_mode);
+        if !disp.execution_guidance.is_empty() {
+            println!("  {}", disp.execution_guidance);
+        }
         if let Some(r) = &disp.resolved_route {
             println!(
                 "  路由裁决: {} · 模型: {}{}",
@@ -3357,8 +3380,34 @@ fn run_flow_context_command(
         bail!("`--workflow` 与 `--workflow-file` 必须且只能指定一个");
     }
     let def = if let Some(id) = workflow {
-        load_workflow_definition(paths, &id, config.workflows.get(&id))
-            .with_context(|| format!("未在 `~/.agents/workflows/` 中找到工作流 `{id}`"))?
+        let root = match &cwd {
+            Some(path) => path.clone(),
+            None => env::current_dir()?,
+        };
+        let run = if let Some(slug) = slug.as_deref() {
+            validate_safe_slug(slug)?;
+            if root
+                .join(".preen/flow")
+                .join(slug)
+                .join("state.json")
+                .try_exists()?
+            {
+                Some(load_flow_run_state(&root, slug)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(state) = run {
+            if state.workflow_id != id {
+                bail!("实例工作流与 --workflow 不匹配");
+            }
+            load_run_definition(paths, &state)?
+        } else {
+            load_workflow_definition(paths, &id, config.workflows.get(&id))
+                .with_context(|| format!("未在 `~/.agents/workflows/` 中找到工作流 `{id}`"))?
+        }
     } else {
         let path = workflow_file.unwrap();
         let raw = fs::read_to_string(&path)

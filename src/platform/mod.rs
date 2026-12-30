@@ -1073,11 +1073,16 @@ pub fn run_command_with_timeout(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    // Pipe EOF normally coincides with exit. Wake immediately, retaining a
+    // bounded fallback for inherited descriptors or early stream closure.
+    let (wake, events) = std::sync::mpsc::channel();
+    let stdout_wake = wake.clone();
     let out_reader = std::thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
         if let Some(mut p) = stdout_pipe {
             let _ = p.read_to_end(&mut buf);
         }
+        let _ = stdout_wake.send(());
         buf
     });
     let err_reader = std::thread::spawn(move || -> Vec<u8> {
@@ -1085,9 +1090,11 @@ pub fn run_command_with_timeout(
         if let Some(mut p) = stderr_pipe {
             let _ = p.read_to_end(&mut buf);
         }
+        let _ = wake.send(());
         buf
     });
 
+    let mut backoff = Duration::from_millis(1);
     let start = Instant::now();
     let status: ExitStatus = loop {
         if let Some(st) = child
@@ -1105,7 +1112,13 @@ pub fn run_command_with_timeout(
                 timeout.as_secs()
             );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+            events.recv_timeout(remaining.min(Duration::from_millis(250)))
+        {
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(25));
+        }
     };
 
     let stdout = out_reader.join().unwrap_or_default();
@@ -1137,6 +1150,22 @@ mod tests {
     use super::*;
     use std::{thread, time::Duration};
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn command_wait_preserves_exit_output_and_timeout_after_early_eof() {
+        let run = |script: &str, limit| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            run_command_with_timeout(cmd, limit, "gate")
+        };
+        let out = run("printf out; printf err >&2; exit 7", Duration::from_secs(2)).unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
+        let err = run("exec 1>&- 2>&-; exec sleep 5", Duration::from_millis(50)).unwrap_err();
+        assert!(err.to_string().contains("超时"));
+    }
 
     #[test]
     fn safe_slug_rejects_traversal_and_separators() {

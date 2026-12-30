@@ -59,6 +59,8 @@ pub enum JsonTransportWriteStyle {
     RooCode,
     /// Zed `context_servers`: modern flat `{ command, args, env }` or `{ url, headers }`.
     Zed,
+    /// Kimi Code CLI 2.11.1: explicit `"transport": "stdio"|"http"|"sse"` and `"enabled": true` (preserving `auth` & `bearerTokenEnvVar`).
+    KimiTransport,
 }
 
 /// Declarative JSON/JSONC schema descriptor shared by JSON-based Agent adapters.
@@ -245,7 +247,10 @@ pub fn parse_json_mcp_object_detailed(
     let disabled = obj.get("disabled").and_then(Value::as_bool) == Some(true)
         || obj.get("enabled").and_then(Value::as_bool) == Some(false);
 
-    let explicit_type = obj.get("type").and_then(Value::as_str);
+    let explicit_type = obj
+        .get("type")
+        .or_else(|| obj.get("transport"))
+        .and_then(Value::as_str);
     let http_url = obj.get("httpUrl").and_then(Value::as_str);
     let server_url = obj.get("serverUrl").and_then(Value::as_str);
     let url = obj.get("url").and_then(Value::as_str);
@@ -323,7 +328,9 @@ pub fn parse_json_mcp_object_detailed(
             McpTransport::Sse
         }
         _ if any_url.is_some() => {
-            if any_url.is_some_and(|u| u.ends_with("/sse")) {
+            if matches!(schema.write_style, JsonTransportWriteStyle::KimiTransport) {
+                McpTransport::Http
+            } else if any_url.is_some_and(|u| u.ends_with("/sse")) {
                 McpTransport::Sse
             } else {
                 McpTransport::Http
@@ -835,6 +842,17 @@ pub fn apply_mcp_entry_to_json_object(
                 | JsonTransportWriteStyle::RooCode => {
                     obj.insert("type".into(), Value::String("stdio".into()));
                 }
+                JsonTransportWriteStyle::KimiTransport => {
+                    obj.shift_remove("auth");
+                    obj.shift_remove("bearerTokenEnvVar");
+                    if matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        Some("stdio" | "sse" | "http" | "streamable-http" | "streamableHttp")
+                    ) {
+                        obj.shift_remove("type");
+                    }
+                    obj.insert("transport".into(), Value::String("stdio".into()));
+                }
                 JsonTransportWriteStyle::Gemini
                 | JsonTransportWriteStyle::StandardUrl
                 | JsonTransportWriteStyle::WindsurfServerUrl
@@ -959,6 +977,26 @@ pub fn apply_mcp_entry_to_json_object(
                         "sse"
                     };
                     obj.insert("type".into(), Value::String(ty.into()));
+                    if let Some(u) = url_str {
+                        obj.insert("url".into(), Value::String(u));
+                    }
+                }
+                JsonTransportWriteStyle::KimiTransport => {
+                    obj.shift_remove("httpUrl");
+                    obj.shift_remove("serverUrl");
+                    obj.shift_remove("cwd");
+                    obj.shift_remove("executor");
+                    obj.shift_remove("environment_id");
+                    if matches!(
+                        obj.get("type").and_then(Value::as_str),
+                        Some("stdio" | "sse" | "http" | "streamable-http" | "streamableHttp")
+                    ) {
+                        obj.shift_remove("type");
+                    }
+                    obj.insert(
+                        "transport".into(),
+                        Value::String(entry.transport.as_str().into()),
+                    );
                     if let Some(u) = url_str {
                         obj.insert("url".into(), Value::String(u));
                     }
@@ -1232,6 +1270,7 @@ pub fn is_adapter_host_installed(paths: &PreenPaths, agent: AgentId) -> bool {
         AgentId::Antigravity => {
             is_managed_agent_binary_or_app_present(paths, ManagedAgentId::Antigravity)
         }
+        AgentId::KimiCli => is_managed_agent_binary_or_app_present(paths, ManagedAgentId::KimiCli),
         AgentId::ClaudeDesktop => {
             is_managed_agent_binary_or_app_present(paths, ManagedAgentId::ClaudeDesktop)
         }
@@ -1423,6 +1462,17 @@ mod tests {
         let bare = r#"{ "command": "node", "args": ["server.js"] }"#;
         let parsed_bare = parse_mcp_json_snippet(bare).unwrap();
         assert!(parsed_bare.contains_key("imported-server"));
+
+        // Kimi Code CLI 2.11.1 `transport` snippet (http & sse)
+        let kimi = r#"{
+            "mcpServers": {
+                "kimi-http": { "url": "https://example.com/sse", "transport": "http", "auth": "oauth" },
+                "kimi-sse": { "url": "https://example.com/events", "transport": "sse" }
+            }
+        }"#;
+        let parsed_kimi = parse_mcp_json_snippet(kimi).unwrap();
+        assert_eq!(parsed_kimi["kimi-http"].transport, McpTransport::Http);
+        assert_eq!(parsed_kimi["kimi-sse"].transport, McpTransport::Sse);
     }
 
     #[test]

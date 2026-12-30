@@ -1344,6 +1344,7 @@ impl PreenAppView {
             ManagedAgentId::ClaudeCode,
             ManagedAgentId::OpenCode,
             ManagedAgentId::GeminiCli,
+            ManagedAgentId::KimiCli,
             ManagedAgentId::Pi,
             ManagedAgentId::QwenCode,
             ManagedAgentId::KiroCli,

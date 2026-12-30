@@ -1400,6 +1400,7 @@ fn list_skills_recursive(
                     | ".github"
                     | ".trae"
                     | ".kiro"
+                    | ".kimi-code"
                     | ".goose"
             );
         if name.starts_with('.') && !is_allowed_dot_container {

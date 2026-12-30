@@ -1,6 +1,6 @@
 //! View 3: MCP Servers Studio — 100% bilingual left `286px` searchable 2-line list with live
 //! probe/drift status dots, `Probe All` + total Token budget summary, and right detail workbench
-//! with 1-click Apply to All Detected / Disable All, Detected-first collapsible 16-client matrix,
+//! with 1-click Apply to All Detected / Disable All, Detected-first collapsible 17-client matrix,
 //! masked env/header inspector, and collapsible per-tool handshake diagnostics.
 
 use std::collections::BTreeSet;
