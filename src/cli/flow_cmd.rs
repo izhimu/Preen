@@ -218,6 +218,21 @@ pub enum RouteCommands {
         #[arg(long)]
         index: usize,
     },
+    /// 设置或清空指定 Agent 的全局启动参数（跨所有角色与固定阶段生效，传 `[]` 清除）
+    SetAgentArgs {
+        /// 目标 Agent 标识（如 kimi-cli, codex, claude-code）
+        #[arg(long)]
+        agent: String,
+        /// 启动参数 JSON 字符串数组（如 `'["--auto"]'`；传 `'[]'` 清除）
+        #[arg(long = "args-json")]
+        args_json: String,
+    },
+    /// 查询指定 Agent 的全局启动参数（只读，不修改配置文件）
+    GetAgentArgs {
+        /// 目标 Agent 标识（如 kimi-cli, codex, claude-code）
+        #[arg(long)]
+        agent: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1434,6 +1449,64 @@ pub fn run_route_command(
                 );
             } else {
                 println!("✓ 已移除角色 `{role}` 第 {index} 顺位候选。");
+            }
+        }
+        RouteCommands::SetAgentArgs { agent, args_json } => {
+            let parsed_agent = ManagedAgentId::from_cli_name(&agent)
+                .with_context(|| format!("未知 Agent 标识 `{agent}`"))?;
+            let args: Vec<String> = serde_json::from_str(&args_json)
+                .context("解析 `--args-json` 失败：必须为 JSON 字符串数组")?;
+            let is_clear = args.is_empty();
+            config.routing.set_agent_args(parsed_agent, args)?;
+            config.save(paths)?;
+            let launch_args = config
+                .routing
+                .agent_args
+                .get(&parsed_agent)
+                .cloned()
+                .unwrap_or_default();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": if is_clear { "cleared" } else { "updated" },
+                        "agent": parsed_agent.as_str(),
+                        "launch_args": launch_args,
+                    }))?
+                );
+            } else if is_clear {
+                println!(
+                    "✓ 已清除 Agent `{}` 的全局启动参数。",
+                    parsed_agent.as_str()
+                );
+            } else {
+                println!(
+                    "✓ 已保存 Agent `{}` 的全局启动参数（{} 项，跨角色与固定阶段生效）：{}",
+                    parsed_agent.as_str(),
+                    launch_args.len(),
+                    serde_json::to_string(&launch_args)?
+                );
+            }
+        }
+        RouteCommands::GetAgentArgs { agent } => {
+            let parsed_agent = ManagedAgentId::from_cli_name(&agent)
+                .with_context(|| format!("未知 Agent 标识 `{agent}`"))?;
+            let launch_args = config
+                .routing
+                .agent_args
+                .get(&parsed_agent)
+                .cloned()
+                .unwrap_or_default();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "agent": parsed_agent.as_str(),
+                        "launch_args": launch_args,
+                    }))?
+                );
+            } else {
+                println!("{}", serde_json::to_string_pretty(&launch_args)?);
             }
         }
     }
@@ -4243,4 +4316,162 @@ pub fn run_flow_snapshot_command(as_json: bool, action: FlowSnapshotCommands) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestRouteCli {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: RouteCommands,
+    }
+
+    #[test]
+    fn route_agent_args_cli_parses_kebab_case_subcommands() {
+        let cli = TestRouteCli::try_parse_from([
+            "preen",
+            "set-agent-args",
+            "--agent",
+            "kimi-cli",
+            "--args-json",
+            r#"["--auto"]"#,
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.action,
+            RouteCommands::SetAgentArgs { ref agent, ref args_json }
+                if agent == "kimi-cli" && args_json == r#"["--auto"]"#
+        ));
+
+        let get_cli =
+            TestRouteCli::try_parse_from(["preen", "get-agent-args", "--agent", "kimi-cli"])
+                .unwrap();
+        assert!(!get_cli.json);
+        assert!(matches!(
+            get_cli.action,
+            RouteCommands::GetAgentArgs { ref agent } if agent == "kimi-cli"
+        ));
+    }
+
+    #[test]
+    fn route_agent_args_run_persists_reads_and_clears_without_saving_invalid_input() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = PreenPaths::for_root(tmp.path());
+        paths.ensure_base_dirs().unwrap();
+        let mut config = PreenConfig::default();
+
+        run_route_command(
+            true,
+            &paths,
+            &mut config,
+            RouteCommands::GetAgentArgs {
+                agent: "kimi-cli".into(),
+            },
+        )
+        .unwrap();
+        assert!(!paths.preen_toml_path().exists());
+
+        run_route_command(
+            true,
+            &paths,
+            &mut config,
+            RouteCommands::SetAgentArgs {
+                agent: "kimi-cli".into(),
+                args_json: r#"["--auto","a b"]"#.into(),
+            },
+        )
+        .unwrap();
+        let reloaded = PreenConfig::load_or_default(&paths).unwrap();
+        assert_eq!(
+            reloaded.routing.agent_args.get(&ManagedAgentId::KimiCli),
+            Some(&vec!["--auto".to_string(), "a b".to_string()])
+        );
+
+        let disk_before = fs::read_to_string(paths.preen_toml_path()).unwrap();
+        run_route_command(
+            true,
+            &paths,
+            &mut config,
+            RouteCommands::GetAgentArgs {
+                agent: "kimi-cli".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(paths.preen_toml_path()).unwrap(),
+            disk_before
+        );
+
+        for bad in [
+            r#"["ok",1]"#,
+            r#""--auto""#,
+            "null",
+            "not-json",
+            r#"["bad\u0000arg"]"#,
+        ] {
+            let res = run_route_command(
+                true,
+                &paths,
+                &mut config,
+                RouteCommands::SetAgentArgs {
+                    agent: "kimi-cli".into(),
+                    args_json: bad.to_string(),
+                },
+            );
+            assert!(res.is_err(), "expected failure for {bad}");
+            assert_eq!(
+                fs::read_to_string(paths.preen_toml_path()).unwrap(),
+                disk_before
+            );
+            assert_eq!(
+                config.routing.agent_args.get(&ManagedAgentId::KimiCli),
+                Some(&vec!["--auto".to_string(), "a b".to_string()])
+            );
+        }
+
+        assert!(
+            run_route_command(
+                true,
+                &paths,
+                &mut config,
+                RouteCommands::SetAgentArgs {
+                    agent: "not-an-agent".into(),
+                    args_json: "[]".into(),
+                },
+            )
+            .is_err()
+        );
+
+        run_route_command(
+            true,
+            &paths,
+            &mut config,
+            RouteCommands::SetAgentArgs {
+                agent: "kimi-cli".into(),
+                args_json: "[]".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !config
+                .routing
+                .agent_args
+                .contains_key(&ManagedAgentId::KimiCli)
+        );
+        assert!(config.routing.is_empty());
+        assert!(
+            PreenConfig::load_or_default(&paths)
+                .unwrap()
+                .routing
+                .agent_args
+                .is_empty()
+        );
+    }
 }

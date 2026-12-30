@@ -148,6 +148,14 @@ impl PreenAppView {
                     scrim_corners,
                     cx,
                 ),
+            ActiveModal::AgentArgsEditor { agent } => self.render_agent_args_editor_modal(
+                p,
+                *agent,
+                progress,
+                interactive,
+                scrim_corners,
+                cx,
+            ),
             ActiveModal::ConfirmDeleteSkill { skill_id } => self.render_confirm_delete_skill(
                 p,
                 skill_id,
@@ -2952,6 +2960,168 @@ impl PreenAppView {
             p,
             "modal-role-candidate-editor",
             loc.tr("添加角色候选规则", "Add Role Candidate Rule"),
+            body,
+            progress,
+            interactive,
+            scrim_corners,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_agent_args_editor_modal(
+        &self,
+        p: &ThemePalette,
+        agent: ManagedAgentId,
+        progress: f32,
+        interactive: bool,
+        scrim_corners: Corners<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_prefs.locale;
+        let mut agent_chips: Vec<AnyElement> = Vec::new();
+        for &ag in ManagedAgentId::ALL {
+            agent_chips.push(
+                toggle_chip(
+                    p,
+                    SharedString::from(format!("agent-args-chip-{}", ag.as_str())),
+                    ag.display_name(),
+                    agent == ag,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_agent_args_target(ag, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        let saved_json = self
+            .config
+            .routing
+            .agent_args
+            .get(&agent)
+            .and_then(|args| serde_json::to_string(args).ok())
+            .unwrap_or_else(|| "[]".to_string());
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(ui_length(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .p(ui_length(10.0))
+                    .rounded(ui_length(8.0))
+                    .bg(p.panel)
+                    .text_size(ui_length(12.0))
+                    .text_color(p.muted.to_hsla())
+                    .child(loc.tr(
+                        "跨角色全局生效：参数绑定到具体 Agent，对它在所有路由角色、降级候选及固定阶段中的派发统一生效，与候选规则相互独立。宿主按 argv 原样传入，Preen 不内置任何权限参数。",
+                        "Global across roles: bound to the Agent itself and applied to its dispatch in every routing role, fallback candidate, and pinned stage — independent of candidate rules. The host passes each item as argv; Preen adds no built-in permission flags.",
+                    )),
+            )
+            .child(form_field(
+                p,
+                loc.tr(
+                    "选择 Agent（独立配置，无需添加候选）",
+                    "Target Agent (standalone, no candidate required)",
+                ),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(ui_length(6.0))
+                    .children(agent_chips),
+            ))
+            .child(form_field(
+                p,
+                loc.tr(
+                    "全局启动参数（JSON 字符串数组）",
+                    "Global Launch Args (JSON string array)",
+                ),
+                self.agent_args_input.clone(),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(ui_length(11.5))
+                    .text_color(p.muted.to_hsla())
+                    .child(match loc {
+                        UiLocale::ZhCn => {
+                            format!("当前已保存：`{saved_json}`（示例：`[\"--auto\"]`，空数组 `[]` 表示清除）")
+                        }
+                        UiLocale::EnUs => format!(
+                            "Currently saved: `{saved_json}` (example: `[\"--auto\"]`; empty `[]` clears)"
+                        ),
+                    }),
+            )
+            .when_some(self.runtime.modal_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(ui_length(12.0))
+                        .text_color(p.danger.to_hsla())
+                        .child(err),
+                )
+            })
+            .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .pt(ui_length(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(ui_length(8.0))
+                    .child(button(
+                        "agent-args-modal-cancel",
+                        p,
+                        loc.tr("取消", "Cancel"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "agent-args-modal-clear",
+                        p,
+                        loc.tr("清空", "Clear"),
+                        ButtonVariant::Outline,
+                        ButtonSize::Normal,
+                        Some(IconName::Trash),
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.clear_agent_args_modal(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "agent-args-modal-save",
+                        p,
+                        loc.tr("保存", "Save"),
+                        ButtonVariant::Primary,
+                        ButtonSize::Normal,
+                        None,
+                        false,
+                        false,
+                        None,
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_agent_args_modal(window, cx);
+                        }),
+                    )),
+            );
+
+        modal_overlay(
+            p,
+            "modal-agent-args-editor",
+            loc.tr("Agent 全局启动参数", "Agent Global Launch Args"),
             body,
             progress,
             interactive,

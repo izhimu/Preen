@@ -42,7 +42,17 @@ preen route remove-role <role-id> --json
 preen route add-candidate <role-id> --agent codex [--model <model-id>] [--provider <provider-id>] --json
 preen route remove-candidate <role-id> --index <1-based> --json
 preen route pick --role <role-id> --json
+preen route set-agent-args --agent kimi-cli --args-json '["--auto"]' --json
+preen route get-agent-args --agent kimi-cli --json
 preen route sync-skill --json
 ```
 
 `ResolvedRoute.cooled` 仅在 `true` 时序列化，`false` 时省略。`true` 表示最后兜底只能选中仍在冷却的目标，宿主不得重试自旋；普通降级候选仍省略该字段。阶段使用 `pinned_agent` / `pinned_model` 时，冷却同时检查固定模型及其在 `models` 中登记的自有供应商，并在路由结果的 `provider` 中返回该供应商。
+
+### 按 Agent 的全局启动参数（`launch_args`）
+
+- 存储于 `preen.toml` 的 `[routing.agent_args]`（键为 `ManagedAgentId` kebab-case 名，如 `kimi-cli = ["--auto"]`），对指定 Agent 跨所有角色、动态模型池、降级/兜底与 `pinned_agent` 固定阶段统一生效，与角色候选解耦，无需先添加候选。
+- `set-agent-args --args-json '<json>'` 要求合法 JSON 字符串数组（`Vec<String>`），参数中的空格按原样保留；传 `'[]'` 删除该 Agent 的配置；包含 NUL（`\u0000`）、非数组或非字符串元素时返回错误且不写入配置。
+- `get-agent-args --agent <id> --json` 严格只读，返回 `{"agent":"kimi-cli","launch_args":[...]}`（未配置时为 `[]`）；`set-agent-args --json` 同样返回 `launch_args` 及 `status`（`updated` / `cleared`）。
+- `route pick --json` 与工作流派发的 `resolved_route` 始终包含 `launch_args` 字段，取自最终选中的 `agent`（降级或固定阶段亦如此）。
+- 宿主按 argv 边界派发：以 `resolved_route.binary_path`（为空时按 `resolved_route.agent` 解析本机二进制）启动进程，把 `launch_args` 逐项作为独立 argv 元素传入（不拼成 shell 命令字符串、不二次拆分或做 shell 求值），再按 `resolved_route.model` 追加对应模型选项。保留宿主自身权限边界，Preen 不内置 `--auto` 等具体权限参数，也不代为启动 Agent。

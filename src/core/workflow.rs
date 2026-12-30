@@ -2033,6 +2033,7 @@ pub fn build_stage_dispatch(
             cooled,
             reason: "阶段显式固定 Agent".into(),
             skipped_candidates: Vec::new(),
+            launch_args: routing.agent_args.get(&pinned).cloned().unwrap_or_default(),
         })
     } else if let Some(role_name) = &stage.role {
         match resolve_role_route(
@@ -3069,7 +3070,14 @@ mod tests {
                 },
             ),
         ]);
-        (providers, models, RoutingPolicyConfig { roles })
+        (
+            providers,
+            models,
+            RoutingPolicyConfig {
+                roles,
+                agent_args: BTreeMap::new(),
+            },
+        )
     }
 
     #[test]
@@ -3221,6 +3229,90 @@ mod tests {
         )
         .unwrap();
         assert!(dispatch.resolved_route.unwrap().cooled);
+    }
+
+    #[test]
+    fn flow_dispatch_launch_args_use_final_agent_for_role_and_pinned() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let (providers, models, mut routing) = sample_routing_config();
+        routing
+            .set_agent_args(ManagedAgentId::Omp, vec!["--omp-arg".into()])
+            .unwrap();
+        routing
+            .set_agent_args(
+                ManagedAgentId::Codex,
+                vec!["--codex-arg".into(), "x y".into()],
+            )
+            .unwrap();
+        let quota = QuotaLedger::default();
+        let inv = AgentInventorySnapshot::default();
+
+        let mut wf = sample_spec_workflow();
+        wf.stages[0].role = Some("fast".into());
+        wf.stages[0].pinned_agent = None;
+        let role_dispatch = start_workflow_run(
+            &ws,
+            &wf,
+            "role-args",
+            "Test",
+            None,
+            &providers,
+            &models,
+            &routing,
+            &quota,
+            &inv,
+        )
+        .unwrap();
+        let role_route = role_dispatch.resolved_route.unwrap();
+        assert_eq!(role_route.agent, ManagedAgentId::Omp);
+        assert_eq!(role_route.launch_args, vec!["--omp-arg".to_string()]);
+
+        wf.stages[0].pinned_agent = Some(ManagedAgentId::Codex);
+        wf.stages[0].pinned_model = Some("gpt-6.3-astra".into());
+        let pinned_dispatch = start_workflow_run(
+            &ws,
+            &wf,
+            "pinned-args",
+            "Test",
+            None,
+            &providers,
+            &models,
+            &routing,
+            &quota,
+            &inv,
+        )
+        .unwrap();
+        let pinned_route = pinned_dispatch.resolved_route.unwrap();
+        assert_eq!(pinned_route.agent, ManagedAgentId::Codex);
+        assert_eq!(
+            pinned_route.launch_args,
+            vec!["--codex-arg".to_string(), "x y".to_string()]
+        );
+
+        wf.stages[0].pinned_agent = Some(ManagedAgentId::ClaudeCode);
+        wf.stages[0].pinned_model = None;
+        let unset_dispatch = start_workflow_run(
+            &ws,
+            &wf,
+            "pinned-unset-args",
+            "Test",
+            None,
+            &providers,
+            &models,
+            &routing,
+            &quota,
+            &inv,
+        )
+        .unwrap();
+        assert!(
+            unset_dispatch
+                .resolved_route
+                .unwrap()
+                .launch_args
+                .is_empty()
+        );
     }
 
     #[test]

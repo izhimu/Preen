@@ -435,7 +435,23 @@ impl PreenAppView {
                         sub_mode.index(),
                         true,
                         sub_pills,
-                    )),
+                    ))
+                    .when(sub_mode == WorkflowSubMode::RoleRouting, |col| {
+                        col.child(button(
+                            "wf-agent-args-entry-btn",
+                            p,
+                            loc.tr("Agent 全局启动参数", "Agent Global Args"),
+                            ButtonVariant::Outline,
+                            ButtonSize::Small,
+                            Some(IconName::Sliders),
+                            false,
+                            false,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_agent_args_editor(None, cx);
+                            }),
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -1984,6 +2000,20 @@ impl PreenAppView {
                                                 cx,
                                             ),
                                         }
+                                    }),
+                                ))
+                                .child(button(
+                                    "role-agent-args-btn",
+                                    p,
+                                    loc.tr("全局参数", "Global Args"),
+                                    ButtonVariant::Outline,
+                                    ButtonSize::Small,
+                                    Some(IconName::Sliders),
+                                    false,
+                                    false,
+                                    None,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_agent_args_editor(None, cx);
                                     }),
                                 ))
                                 .child(button(

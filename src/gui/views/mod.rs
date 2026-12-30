@@ -241,6 +241,7 @@ pub struct PreenAppView {
     pub(super) role_intents_input: Entity<TextInput>,
     pub(super) cand_model_input: Entity<TextInput>,
     pub(super) cand_provider_input: Entity<TextInput>,
+    pub(super) agent_args_input: Entity<TextInput>,
 
     theme_fade: PaletteCrossfade,
     theme_was_animating: bool,
@@ -553,6 +554,16 @@ impl PreenAppView {
         let cand_provider_input = cx.new(|cx| {
             TextInput::monospace(cx, "", loc.tr("可选所属供应商 ID", "Optional provider ID"))
         });
+        let agent_args_input = cx.new(|cx| {
+            TextInput::monospace(
+                cx,
+                "[]",
+                loc.tr(
+                    "[\"--auto\"]（JSON 字符串数组）",
+                    "[\"--auto\"] (JSON string array)",
+                ),
+            )
+        });
 
         let root_focus = cx.focus_handle();
         window.focus(&root_focus, cx);
@@ -763,6 +774,15 @@ impl PreenAppView {
                 },
             ));
         }
+        subscriptions.push(cx.subscribe_in(
+            &agent_args_input,
+            window,
+            |this, _, _: &InputSubmitted, window, cx| {
+                if matches!(this.active_modal, Some(ActiveModal::AgentArgsEditor { .. })) {
+                    this.submit_agent_args_modal(window, cx);
+                }
+            },
+        ));
 
         let updater = Updater::default();
         let initial_palette = ui_prefs.theme.palette();
@@ -1046,6 +1066,7 @@ impl PreenAppView {
             role_intents_input,
             cand_model_input,
             cand_provider_input,
+            agent_args_input,
             theme_fade: PaletteCrossfade::new(initial_palette),
             theme_was_animating: false,
             last_blur_active: None,
@@ -1389,6 +1410,15 @@ impl PreenAppView {
         });
         self.cand_provider_input.update(cx, |i, cx| {
             i.set_placeholder(next.tr("可选所属供应商 ID", "Optional provider ID"), cx);
+        });
+        self.agent_args_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                next.tr(
+                    "[\"--auto\"]（JSON 字符串数组）",
+                    "[\"--auto\"] (JSON string array)",
+                ),
+                cx,
+            );
         });
 
         self.push_tray_snapshot();
@@ -4192,6 +4222,152 @@ impl PreenAppView {
         );
     }
 
+    pub(super) fn open_agent_args_editor(
+        &mut self,
+        agent: Option<ManagedAgentId>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = agent
+            .or_else(|| self.config.routing.agent_args.keys().next().copied())
+            .or_else(|| {
+                self.runtime
+                    .agent_inventory
+                    .items
+                    .iter()
+                    .find(|i| i.presence == AgentPresence::Installed)
+                    .map(|i| i.id)
+            })
+            .unwrap_or(ManagedAgentId::Codex);
+        self.runtime.modal_error = None;
+        let text = format_agent_args_json(
+            self.config
+                .routing
+                .agent_args
+                .get(&target)
+                .map(|args| args.as_slice()),
+        );
+        self.agent_args_input
+            .update(cx, |i, cx| i.set_text(&text, cx));
+        self.active_modal = Some(ActiveModal::AgentArgsEditor { agent: target });
+        cx.notify();
+    }
+
+    pub(super) fn select_agent_args_target(
+        &mut self,
+        agent: ManagedAgentId,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_modal, Some(ActiveModal::AgentArgsEditor { .. })) {
+            return;
+        }
+        self.runtime.modal_error = None;
+        let text = format_agent_args_json(
+            self.config
+                .routing
+                .agent_args
+                .get(&agent)
+                .map(|args| args.as_slice()),
+        );
+        self.agent_args_input
+            .update(cx, |i, cx| i.set_text(&text, cx));
+        self.active_modal = Some(ActiveModal::AgentArgsEditor { agent });
+        cx.notify();
+    }
+
+    fn persist_agent_args(
+        &mut self,
+        agent: ManagedAgentId,
+        args: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let previous = self.config.routing.agent_args.get(&agent).cloned();
+        self.config.routing.set_agent_args(agent, args)?;
+        if let Err(err) = self.config.save(&self.paths) {
+            match previous {
+                Some(prev) => {
+                    self.config.routing.agent_args.insert(agent, prev);
+                }
+                None => {
+                    self.config.routing.agent_args.remove(&agent);
+                }
+            }
+            return Err(err);
+        }
+        let _ = sync_global_routing_policy_skill(&self.paths, &self.config.routing);
+        Ok(())
+    }
+
+    pub(super) fn submit_agent_args_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let loc = self.ui_prefs.locale;
+        let agent = match &self.active_modal {
+            Some(ActiveModal::AgentArgsEditor { agent }) => *agent,
+            _ => return,
+        };
+        let raw = self.agent_args_input.read(cx).text();
+        let args = match parse_agent_args_input(&raw) {
+            Ok(args) => args,
+            Err(err) => {
+                self.runtime.modal_error = Some(match loc {
+                    UiLocale::ZhCn => {
+                        format!("参数格式无效：请输入 JSON 字符串数组（如 [\"--auto\"]）。{err}")
+                    }
+                    UiLocale::EnUs => {
+                        format!(
+                            "Invalid launch args: expected a JSON string array (e.g. [\"--auto\"]). {err}"
+                        )
+                    }
+                });
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(e) = self.persist_agent_args(agent, args) {
+            self.runtime.modal_error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.rebuild_local_caches();
+        self.close_modal(window, cx);
+        self.show_toast_toned(
+            match loc {
+                UiLocale::ZhCn => format!(
+                    "已保存 {} 的全局启动参数（跨角色生效）",
+                    agent.display_name()
+                ),
+                UiLocale::EnUs => format!(
+                    "Saved global launch args for {} (applies across all roles)",
+                    agent.display_name()
+                ),
+            },
+            ToastTone::Success,
+            cx,
+        );
+    }
+
+    pub(super) fn clear_agent_args_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let loc = self.ui_prefs.locale;
+        let agent = match &self.active_modal {
+            Some(ActiveModal::AgentArgsEditor { agent }) => *agent,
+            _ => return,
+        };
+        if let Err(e) = self.persist_agent_args(agent, Vec::new()) {
+            self.runtime.modal_error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.rebuild_local_caches();
+        self.close_modal(window, cx);
+        self.show_toast_toned(
+            match loc {
+                UiLocale::ZhCn => format!("已清空 {} 的全局启动参数", agent.display_name()),
+                UiLocale::EnUs => {
+                    format!("Cleared global launch args for {}", agent.display_name())
+                }
+            },
+            ToastTone::Success,
+            cx,
+        );
+    }
+
     pub(super) fn install_or_update_builtin_preen_skill_ui(
         &mut self,
         enable_detected: bool,
@@ -5728,9 +5904,51 @@ pub(super) fn ellipsize_single_line(text: &str, max_units: usize) -> String {
     format!("{prefix}…")
 }
 
+fn format_agent_args_json(args: Option<&[String]>) -> String {
+    args.and_then(|items| serde_json::to_string(items).ok())
+        .unwrap_or_else(|| "[]".to_string())
+}
+
+fn parse_agent_args_input(raw: &str) -> Result<Vec<String>, serde_json::Error> {
+    serde_json::from_str::<Vec<String>>(raw.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_args_json_input_formats_and_validates_string_arrays() {
+        assert_eq!(format_agent_args_json(None), "[]");
+        assert_eq!(format_agent_args_json(Some(&[])), "[]");
+        let args = vec!["--auto".to_string(), "a b".to_string()];
+        let encoded = format_agent_args_json(Some(&args));
+        assert!(!encoded.contains('\n'));
+        assert_eq!(parse_agent_args_input(&encoded).unwrap(), args);
+
+        assert_eq!(
+            parse_agent_args_input("  []  ").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_agent_args_input(r#"["--flag", "value with spaces"]"#).unwrap(),
+            vec!["--flag".to_string(), "value with spaces".to_string()]
+        );
+        for invalid in [
+            "",
+            "--auto",
+            "\"--auto\"",
+            "{}",
+            "[\"--auto\", 1]",
+            "[true]",
+            "[",
+        ] {
+            assert!(
+                parse_agent_args_input(invalid).is_err(),
+                "should reject: {invalid}"
+            );
+        }
+    }
 
     #[test]
     fn ellipsize_single_line_keeps_short_text_and_breaks_cleanly() {

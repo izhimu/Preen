@@ -75,6 +75,6 @@ preen doctor [<name>] --timeout-secs 8 --json
 - **确定性阶段门禁 DAG 工作流（`preen flow`）**：见 [references/workflows-dag.md](./references/workflows-dag.md)
   - 速查：`preen flow <list|show|set|enable|disable|remove|start|status|prompt|next> ... --json`（纯旁路协议：宿主执行 Agent；支持 `--artifact-dir`、`transitions`、SHA-256 防篡改锁定与 `.attempt-N` 打回归档）。
 - **供应商额度池、429 冷却避让与角色路由（`preen provider|quota|route`）**：见 [references/routing-and-quota.md](./references/routing-and-quota.md)
-  - 速查：`preen route pick --role <fast|design|code|review> --json`、`preen quota status --json`、`preen quota cooldown --model <id> --for 30m --json`。
+  - 速查：`preen route pick --role <fast|design|code|review> --json`（返回 `binary_path` 与 Agent 全局 `launch_args`，宿主按独立 argv 项传入并保留权限边界）、`preen route set-agent-args --agent kimi-cli --args-json '["--auto"]' --json`（`get-agent-args` 只读查询，`'[]'` 清除，跨角色与固定阶段生效）、`preen quota status --json`、`preen quota cooldown --model <id> --for 30m --json`。
 - **22 款 AI Agent 安装盘点、卸载预览与缓存瘦身（`preen agent`）**：见 [references/agent-lifecycle.md](./references/agent-lifecycle.md)
   - 速查：`preen agent list [--fast | --all | --residual] --json`、`preen agent clean <id> [--include-sessions] --dry-run --json`。

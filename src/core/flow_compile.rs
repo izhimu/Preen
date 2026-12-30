@@ -358,7 +358,7 @@ Preen owns state, routing, prompts, and deterministic gates. The host owns every
    Pass the raw task as one literal argv value through the host; never interpolate client-expanded variables into shell commands.\n\
 2. Follow the returned JSON contract:\n\
    - `execution_mode == \"host-interactive\"`: execute in this chat, discuss with the user when required, and write `expected_outputs` under the artifact root.\n\
-   - `execution_mode == \"external-dispatch\"`: the host dispatches the exact `resolved_route.agent` / `resolved_route.model`. Read `prompt_file`; if absent, run `preen flow prompt <slug> --write --json`. Preen never launches that agent.\n\
+   - `execution_mode == \"external-dispatch\"`: the host dispatches the exact `resolved_route` by launching `resolved_route.binary_path` (or the host-resolved binary for `resolved_route.agent` when null) with `resolved_route.launch_args` as independent literal argv elements plus the model selection for `resolved_route.model`. Never shell-join or re-split `launch_args`. Read `prompt_file`; if absent, run `preen flow prompt <slug> --write --json`. Preserve the model and host permission boundaries: Preen adds no permission flags and never launches that agent.\n\
    - When `worktree_isolation` is true, the host creates or selects the worktree and passes its path as `--artifact-dir <path>` to every flow call. Keep the original `--cwd` for state and locks.\n\
 3. On HTTP 429 or quota exhaustion, record `preen quota cooldown --model <model-id> --for 30m --json` (or `--provider <provider-id>`), then re-query `preen flow status <slug> --json`. If `resolved_route.cooled` is true, do not retry-spin; wait or ask the user to change routing.\n\
 4. After the host writes outputs, advance via `preen flow next <slug> --json` with the same `--cwd` and `--artifact-dir`. {}\n\
@@ -400,7 +400,7 @@ argument-hint: \"<task-description>\"\n\
 Execute Preen sidecar workflow `{}` ({}) for task: {arg_token}\n\n\
 Preen owns state, routing, prompts, and gates; this host owns agent execution and worktrees.\n\
 1. Derive a concise 2-4 word `<kebab-slug>` and run `preen flow start {} --slug <kebab-slug> --task {task_arg} --json`. {task_note}\n\
-2. For `host-interactive`, execute here and write `expected_outputs`. For `external-dispatch`, dispatch the exact `resolved_route` through the host and read `prompt_file`; if absent, run `preen flow prompt <slug> --write --json`. Preen never launches the agent.\n\
+2. For `host-interactive`, execute here and write `expected_outputs`. For `external-dispatch`, the host dispatches the exact `resolved_route` by launching `resolved_route.binary_path` (or the host-resolved binary for `resolved_route.agent` when null) with `resolved_route.launch_args` as independent literal argv elements plus the model selection for `resolved_route.model`, and reads `prompt_file`; if absent, run `preen flow prompt <slug> --write --json`. Never shell-join or re-split `launch_args`. Preserve the model and host permission boundaries: Preen adds no permission flags and never launches the agent.\n\
 3. If `worktree_isolation` is true, pass the host-selected worktree as `--artifact-dir <path>` on every flow call; keep the original `--cwd` for state and locks.\n\
 4. On HTTP 429, run `preen quota cooldown --model <model-id> --for 30m --json` (or `--provider <provider-id>`), then re-query status. Never retry-spin when `resolved_route.cooled` is true.\n\
 5. Run `preen flow next <slug> --json` after outputs are ready. {} On `blocked_gate`, read `blocker`, repair the artifact or failed gate, then retry.\n\n\
@@ -2384,6 +2384,23 @@ mod tests {
         assert!(slash_task.content.contains("--task '<task>'"));
         assert!(!slash_task.content.contains("{{task}}"));
         assert!(!slash_task.content.contains(&def.stages[0].instruction));
+
+        for agent in [AgentId::ClaudeCode, AgentId::Omp, AgentId::GeminiCli] {
+            let content = render_adapter(&full, agent, None).unwrap().content;
+            assert!(content.contains("resolved_route.binary_path"), "{agent:?}");
+            assert!(content.contains("resolved_route.launch_args"), "{agent:?}");
+            assert!(
+                content.contains("independent literal argv elements"),
+                "{agent:?}"
+            );
+            assert!(content.contains("resolved_route.model"), "{agent:?}");
+            assert!(content.contains("never launches"), "{agent:?}");
+            assert!(!content.contains("--auto"), "{agent:?}");
+            assert!(
+                !content.contains("dangerously-skip-permissions"),
+                "{agent:?}"
+            );
+        }
 
         let slash_user = render_adapter(&full, AgentId::Cline, Some("<user-task>")).unwrap();
         assert!(slash_user.content.contains("for task: <user-task>"));

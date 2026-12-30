@@ -253,11 +253,27 @@ pub struct RoutingRoleConfig {
 pub struct RoutingPolicyConfig {
     #[serde(default)]
     pub roles: BTreeMap<String, RoutingRoleConfig>,
+    /// Global per-Agent launch arguments applied across all roles and pinned stages (`[routing.agent_args]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_args: BTreeMap<ManagedAgentId, Vec<String>>,
 }
 
 impl RoutingPolicyConfig {
     pub fn is_empty(&self) -> bool {
-        self.roles.is_empty()
+        self.roles.is_empty() && self.agent_args.is_empty()
+    }
+
+    /// Sets global launch arguments for `agent`; `[]` removes the entry and NUL bytes are rejected.
+    pub fn set_agent_args(&mut self, agent: ManagedAgentId, args: Vec<String>) -> Result<()> {
+        if args.iter().any(|arg| arg.contains('\0')) {
+            bail!("Agent `{}` 的启动参数不能包含 NUL 字符", agent.as_str());
+        }
+        if args.is_empty() {
+            self.agent_args.remove(&agent);
+        } else {
+            self.agent_args.insert(agent, args);
+        }
+        Ok(())
     }
 }
 
@@ -678,8 +694,11 @@ pub struct ResolvedRoute {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cooled: bool,
     pub reason: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_candidates: Vec<String>,
+    /// Agent-global launch arguments for the final selected `agent` (pass as separate argv items).
+    #[serde(default)]
+    pub launch_args: Vec<String>,
 }
 
 /// Evaluates explicit `RoutingRoleConfig` candidates + dynamic `[models]` / `[providers]` against
@@ -831,6 +850,11 @@ pub fn resolve_role_route(
                         cooled: false,
                         reason: format!("命中角色候选 #{}（{}）", idx + 1, health_note),
                         skipped_candidates: skipped.clone(),
+                        launch_args: routing
+                            .agent_args
+                            .get(&cand.agent)
+                            .cloned()
+                            .unwrap_or_default(),
                     };
                     if best
                         .as_ref()
@@ -905,6 +929,11 @@ pub fn resolve_role_route(
                         mcfg.priority, health_note
                     ),
                     skipped_candidates: Vec::new(),
+                    launch_args: routing
+                        .agent_args
+                        .get(&chosen_agent)
+                        .cloned()
+                        .unwrap_or_default(),
                 };
                 if best
                     .as_ref()
@@ -966,6 +995,11 @@ pub fn resolve_role_route(
                     cooled: allow_cooled && is_cli_actively_cooled(fallback_cli),
                     reason: "本机已安装 CLI 兜底匹配（尚未配置可用角色候选或全部处于冷却）".into(),
                     skipped_candidates: skipped,
+                    launch_args: routing
+                        .agent_args
+                        .get(&fallback_cli)
+                        .cloned()
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -1302,7 +1336,14 @@ mod tests {
                 },
             ),
         ]);
-        (providers, models, RoutingPolicyConfig { roles })
+        (
+            providers,
+            models,
+            RoutingPolicyConfig {
+                roles,
+                agent_args: BTreeMap::new(),
+            },
+        )
     }
 
     #[test]
@@ -1446,5 +1487,131 @@ description = "Code"
             ProvidersBundleToml::parse_and_validate("[providers.\"../bad\"]\nname = \"Bad\"\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn agent_args_config_set_clear_nul_and_toml_roundtrip() {
+        let mut routing = RoutingPolicyConfig::default();
+        assert!(routing.is_empty());
+
+        routing
+            .set_agent_args(
+                ManagedAgentId::KimiCli,
+                vec!["--auto".to_string(), "a b".to_string()],
+            )
+            .unwrap();
+        assert!(!routing.is_empty());
+        assert_eq!(
+            routing.agent_args.get(&ManagedAgentId::KimiCli),
+            Some(&vec!["--auto".to_string(), "a b".to_string()])
+        );
+
+        let before_nul = routing.clone();
+        assert!(
+            routing
+                .set_agent_args(
+                    ManagedAgentId::KimiCli,
+                    vec!["--auto".to_string(), "bad\0arg".to_string()],
+                )
+                .is_err()
+        );
+        assert_eq!(routing, before_nul);
+
+        let toml_raw =
+            ProvidersBundleToml::serialize_pretty(&BTreeMap::new(), &BTreeMap::new(), &routing)
+                .unwrap();
+        assert!(toml_raw.contains("[routing.agent_args]"), "{toml_raw}");
+        let value: toml::Value = toml::from_str(&toml_raw).unwrap();
+        assert_eq!(
+            value["routing"]["agent_args"]["kimi-cli"],
+            toml::Value::Array(vec![
+                toml::Value::String("--auto".into()),
+                toml::Value::String("a b".into()),
+            ])
+        );
+        let parsed = ProvidersBundleToml::parse_and_validate(&toml_raw).unwrap();
+        assert_eq!(parsed.routing, routing);
+
+        let legacy = ProvidersBundleToml::parse_and_validate(
+            "[routing.roles.fast]\ndescription = \"Fast\"\n",
+        )
+        .unwrap();
+        assert!(legacy.routing.agent_args.is_empty());
+
+        routing
+            .set_agent_args(ManagedAgentId::KimiCli, Vec::new())
+            .unwrap();
+        assert!(!routing.agent_args.contains_key(&ManagedAgentId::KimiCli));
+        assert!(routing.is_empty());
+    }
+
+    #[test]
+    fn route_launch_args_follow_final_agent_across_candidates_fallback_and_last_resort() {
+        let (providers, models, mut routing) = sample_routing_fixture();
+        routing
+            .set_agent_args(ManagedAgentId::Codex, vec!["--codex-flag".into()])
+            .unwrap();
+        routing
+            .set_agent_args(ManagedAgentId::Omp, vec!["--auto".into(), "a b".into()])
+            .unwrap();
+        routing
+            .set_agent_args(ManagedAgentId::ClaudeCode, vec!["--claude-flag".into()])
+            .unwrap();
+
+        let inv = mock_inventory(&[ManagedAgentId::Codex, ManagedAgentId::Omp]);
+        let now = Utc::now();
+        let mut quota = QuotaLedger::default();
+
+        let primary =
+            resolve_role_route("code", &providers, &models, &routing, &quota, &inv, now).unwrap();
+        assert_eq!(primary.agent, ManagedAgentId::Codex);
+        assert_eq!(primary.launch_args, vec!["--codex-flag".to_string()]);
+
+        quota
+            .set_model_cooldown(
+                "gpt-6.3-astra",
+                parse_compact_duration("30m").unwrap(),
+                Some("429".into()),
+                now,
+            )
+            .unwrap();
+        let fallback =
+            resolve_role_route("code", &providers, &models, &routing, &quota, &inv, now).unwrap();
+        assert_eq!(fallback.agent, ManagedAgentId::Omp);
+        assert!(fallback.fallback_used);
+        assert_eq!(
+            fallback.launch_args,
+            vec!["--auto".to_string(), "a b".to_string()]
+        );
+
+        routing
+            .set_agent_args(ManagedAgentId::Omp, Vec::new())
+            .unwrap();
+        let fallback_cleared =
+            resolve_role_route("code", &providers, &models, &routing, &quota, &inv, now).unwrap();
+        assert_eq!(fallback_cleared.agent, ManagedAgentId::Omp);
+        assert!(fallback_cleared.launch_args.is_empty());
+
+        let inv_claude = mock_inventory(&[ManagedAgentId::ClaudeCode]);
+        let last_resort = resolve_role_route(
+            "unconfigured",
+            &providers,
+            &models,
+            &routing,
+            &quota,
+            &inv_claude,
+            now,
+        )
+        .unwrap();
+        assert_eq!(last_resort.agent, ManagedAgentId::ClaudeCode);
+        assert!(last_resort.fallback_used);
+        assert_eq!(last_resort.launch_args, vec!["--claude-flag".to_string()]);
+
+        let legacy_json = serde_json::to_value(&last_resort).unwrap();
+        assert_eq!(legacy_json["launch_args"][0], "--claude-flag");
+        let mut without_field = legacy_json;
+        without_field.as_object_mut().unwrap().remove("launch_args");
+        let legacy_route: ResolvedRoute = serde_json::from_value(without_field).unwrap();
+        assert!(legacy_route.launch_args.is_empty());
     }
 }

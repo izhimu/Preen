@@ -604,4 +604,51 @@ tags = ["rust"]
         let reloaded_ledger = OwnershipLedger::load_or_default(&paths).unwrap();
         assert!(reloaded_ledger.owns_skill(AgentId::ClaudeCode, "reentrant-skill"));
     }
+
+    #[test]
+    fn preen_config_agent_args_toml_keys_and_legacy_compat() {
+        use crate::core::agent_manager::ManagedAgentId;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = PreenPaths::for_root(tmp.path());
+        paths.ensure_base_dirs().unwrap();
+
+        let legacy = PreenConfig::load_or_default(&paths).unwrap();
+        assert!(legacy.routing.agent_args.is_empty());
+
+        let mut cfg = PreenConfig::default();
+        cfg.routing
+            .set_agent_args(
+                ManagedAgentId::KimiCli,
+                vec!["--auto".to_string(), "a b".to_string()],
+            )
+            .unwrap();
+        cfg.save(&paths).unwrap();
+
+        let raw = fs::read_to_string(paths.preen_toml_path()).unwrap();
+        assert!(raw.contains("[routing.agent_args]"), "{raw}");
+        let value: toml::Value = toml::from_str(&raw).unwrap();
+        assert_eq!(
+            value["routing"]["agent_args"]["kimi-cli"][0].as_str(),
+            Some("--auto")
+        );
+
+        let reloaded = PreenConfig::load_or_default(&paths).unwrap();
+        assert_eq!(reloaded.routing, cfg.routing);
+        assert!(!reloaded.routing.is_empty());
+
+        cfg.routing
+            .set_agent_args(ManagedAgentId::KimiCli, Vec::new())
+            .unwrap();
+        cfg.save(&paths).unwrap();
+        let raw_cleared = fs::read_to_string(paths.preen_toml_path()).unwrap();
+        assert!(!raw_cleared.contains("agent_args"), "{raw_cleared}");
+        assert!(!raw_cleared.contains("[routing]"), "{raw_cleared}");
+        assert!(
+            PreenConfig::load_or_default(&paths)
+                .unwrap()
+                .routing
+                .is_empty()
+        );
+    }
 }

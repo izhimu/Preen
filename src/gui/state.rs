@@ -870,6 +870,9 @@ pub enum ActiveModal {
     RoleCandidateEditor {
         role_id: String,
     },
+    AgentArgsEditor {
+        agent: ManagedAgentId,
+    },
     ConfirmDeleteSkill {
         skill_id: String,
     },

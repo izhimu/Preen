@@ -10812,3 +10812,258 @@ outputs = []
     );
     assert!(!mounted_skill.exists());
 }
+
+#[test]
+fn route_agent_args_cli_config_pick_flow_and_clear() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/preen");
+    let data_dir = home.join(".local/share/preen");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+
+    let shim_ext = if cfg!(windows) { ".cmd" } else { "" };
+    for cmd_name in ["kimi", "omp"] {
+        let shim = local_bin.join(format!("{cmd_name}{shim_ext}"));
+        if cfg!(windows) {
+            fs::write(&shim, "@echo off\r\necho 1.0.0\r\n").unwrap();
+        } else {
+            fs::write(&shim, "#!/bin/sh\necho \"1.0.0\"\n").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_preen");
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let path_env = format!(
+        "{}{}{}",
+        local_bin.display(),
+        sep,
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("PREEN_HOME_DIR", &home)
+            .env("PREEN_CONFIG_DIR", &cfg_dir)
+            .env("PREEN_DATA_DIR", &data_dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("PATH", &path_env)
+            .output()
+            .expect("run preen cli")
+    };
+
+    let initial_get = run_cli(&["route", "get-agent-args", "--agent", "kimi-cli", "--json"]);
+    assert!(
+        initial_get.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial_get.stderr)
+    );
+    let initial_json: serde_json::Value = serde_json::from_slice(&initial_get.stdout).unwrap();
+    assert_eq!(initial_json["launch_args"], serde_json::json!([]));
+
+    for desired in [r#"["--auto"]"#, r#"["--auto","a b"]"#] {
+        let set_out = run_cli(&[
+            "route",
+            "set-agent-args",
+            "--agent",
+            "kimi-cli",
+            "--args-json",
+            desired,
+            "--json",
+        ]);
+        assert!(
+            set_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&set_out.stderr)
+        );
+        let get_out = run_cli(&["route", "get-agent-args", "--agent", "kimi-cli", "--json"]);
+        assert!(get_out.status.success());
+        let get_json: serde_json::Value = serde_json::from_slice(&get_out.stdout).unwrap();
+        assert_eq!(
+            get_json["launch_args"],
+            serde_json::from_str::<serde_json::Value>(desired).unwrap()
+        );
+        assert_eq!(get_json["agent"].as_str(), Some("kimi-cli"));
+    }
+
+    let toml_text = fs::read_to_string(cfg_dir.join("preen.toml")).unwrap();
+    let toml_val: toml::Value = toml::from_str(&toml_text).unwrap();
+    assert_eq!(
+        toml_val["routing"]["agent_args"]["kimi-cli"][1].as_str(),
+        Some("a b")
+    );
+
+    for bad in [
+        r#"["a",1]"#,
+        r#""--str""#,
+        "null",
+        r#"["x\u0000y"]"#,
+        "not-json",
+    ] {
+        let bad_out = run_cli(&[
+            "route",
+            "set-agent-args",
+            "--agent",
+            "kimi-cli",
+            "--args-json",
+            bad,
+            "--json",
+        ]);
+        assert!(!bad_out.status.success(), "should reject {bad}");
+        assert_eq!(
+            fs::read_to_string(cfg_dir.join("preen.toml")).unwrap(),
+            toml_text,
+            "invalid args-json must not rewrite preen.toml: {bad}"
+        );
+    }
+
+    let add_kimi = run_cli(&[
+        "route",
+        "add-candidate",
+        "fast",
+        "--agent",
+        "kimi-cli",
+        "--json",
+    ]);
+    assert!(add_kimi.status.success());
+    let set_omp = run_cli(&[
+        "route",
+        "set-agent-args",
+        "--agent",
+        "omp",
+        "--args-json",
+        r#"["--omp-mode"]"#,
+        "--json",
+    ]);
+    assert!(set_omp.status.success());
+    let add_omp = run_cli(&["route", "add-candidate", "code", "--agent", "omp", "--json"]);
+    assert!(add_omp.status.success());
+    let pick_code = run_cli(&["route", "pick", "--role", "code", "--json"]);
+    assert!(pick_code.status.success());
+    let pick_code_json: serde_json::Value = serde_json::from_slice(&pick_code.stdout).unwrap();
+    assert_eq!(pick_code_json["agent"].as_str(), Some("omp"));
+    assert_eq!(
+        pick_code_json["launch_args"],
+        serde_json::json!(["--omp-mode"])
+    );
+
+    let pick = run_cli(&["route", "pick", "--role", "fast", "--json"]);
+    assert!(
+        pick.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pick.stderr)
+    );
+    let pick_json: serde_json::Value = serde_json::from_slice(&pick.stdout).unwrap();
+    assert_eq!(pick_json["agent"].as_str(), Some("kimi-cli"));
+    assert_eq!(
+        pick_json["launch_args"],
+        serde_json::json!(["--auto", "a b"])
+    );
+
+    fs::create_dir_all(home.join(".agents/workflows")).unwrap();
+    fs::write(
+        home.join(".agents/workflows/agent-args-role.toml"),
+        r#"id = "agent-args-role"
+name = "Agent Args Role"
+description = "Role launch args"
+
+[[stages]]
+id = "work"
+title = "Work"
+kind = "task"
+role = "fast"
+instruction = "Do role work"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        home.join(".agents/workflows/agent-args-pinned.toml"),
+        r#"id = "agent-args-pinned"
+name = "Agent Args Pinned"
+description = "Pinned launch args"
+
+[[stages]]
+id = "work"
+title = "Work"
+kind = "task"
+role = "code"
+pinned_agent = "kimi-cli"
+instruction = "Do pinned work"
+"#,
+    )
+    .unwrap();
+
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    for (wf_id, slug, expected_agent, expected_args) in [
+        (
+            "agent-args-role",
+            "role-launch",
+            "kimi-cli",
+            serde_json::json!(["--auto", "a b"]),
+        ),
+        (
+            "agent-args-pinned",
+            "pinned-launch",
+            "kimi-cli",
+            serde_json::json!(["--auto", "a b"]),
+        ),
+    ] {
+        let start = run_cli(&[
+            "flow",
+            "start",
+            wf_id,
+            "--slug",
+            slug,
+            "--task",
+            "verify launch args",
+            "--cwd",
+            proj.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(
+            start.status.success(),
+            "{}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let start_json: serde_json::Value = serde_json::from_slice(&start.stdout).unwrap();
+        assert_eq!(
+            start_json["resolved_route"]["agent"].as_str(),
+            Some(expected_agent)
+        );
+        assert_eq!(start_json["resolved_route"]["launch_args"], expected_args);
+    }
+
+    let clear = run_cli(&[
+        "route",
+        "set-agent-args",
+        "--agent",
+        "kimi-cli",
+        "--args-json",
+        "[]",
+        "--json",
+    ]);
+    assert!(
+        clear.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clear.stderr)
+    );
+
+    let after_clear_get = run_cli(&["route", "get-agent-args", "--agent", "kimi-cli", "--json"]);
+    let after_clear_json: serde_json::Value =
+        serde_json::from_slice(&after_clear_get.stdout).unwrap();
+    assert_eq!(after_clear_json["launch_args"], serde_json::json!([]));
+
+    let after_clear_pick = run_cli(&["route", "pick", "--role", "fast", "--json"]);
+    let after_clear_pick_json: serde_json::Value =
+        serde_json::from_slice(&after_clear_pick.stdout).unwrap();
+    assert_eq!(after_clear_pick_json["agent"].as_str(), Some("kimi-cli"));
+    assert_eq!(after_clear_pick_json["launch_args"], serde_json::json!([]));
+}
